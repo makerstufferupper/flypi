@@ -1,9 +1,11 @@
 <script lang="ts">
 	import type { FlypiAppState } from "./lib/app-state.svelte.ts";
 	import { FollowNewest } from "./lib/follow.ts";
+	import { fleetGroups, fleetRowText, type FleetNode } from "./lib/fleet-view.ts";
 	import { formatCache, type RenderedMessage, type Transcript, type ToolCard } from "../src/shared/transcript.ts";
 	import { nextPhase, type GoalAction, type GoalPhase } from "../src/shared/goal-phase.ts";
 	import type { TaskItem, TaskStatus } from "../src/agent/goals.ts";
+	import type { FleetRow } from "../src/server/protocol.ts";
 
 	// `GOAL_TOOL`/`TASK_TOOL` in `src/agent/goals.ts`, spelled out rather than imported: that module reads
 	// `node:crypto` and `node:fs`, and this component is in the browser bundle. Only its types come over.
@@ -186,7 +188,64 @@
 	function taskLine(task: TaskItem): string {
 		return `${GLYPH[task.status] ?? "○"} ${task.content}`;
 	}
+
+	/**
+	 * The subagents of the conversation on screen, as the list should walk them. `app.fleet` is the active
+	 * chat's snapshot and nothing else (ui/lib/app-state.svelte.ts:232); the order, the nesting, the workflow
+	 * groups and every string on a row are `ui/lib/fleet-view.ts`'s, so this component only iterates.
+	 */
+	const fleet = $derived(fleetGroups(app.fleet));
+	// `""` for "no snapshot yet", which is the fourth state and renders no section at all (decision 8).
+	const availability = $derived(app.fleet?.availability ?? "");
+
+	/** The workflow group's own line. Composed in one piece for the reason `peekLabel` gives: an
+	 *  interpolated multi-branch expression is what spends the `ui/**` branch floor. */
+	function workflowLine(group: { workflowId: string; rows: FleetRow[] }): string {
+		const n = group.rows.length;
+		return `workflow ${group.workflowId} · ${n} ${n === 1 ? "member" : "members"}`;
+	}
 </script>
+
+<!-- One row of the fleet: its name, what it has done, and — when the host cannot reach it — why. Nothing here
+     answers a click, and the only thing a row can open is the list of its own children. -->
+{#snippet fleetRow(row: FleetRow, children: FleetNode[])}
+	{@const text = fleetRowText(row)}
+	<li data-agent={row.id} data-kind={row.type} data-status={row.status}>
+		<span class="fleet-title">{text.title}</span>
+		<span class="fleet-meta">{text.meta}</span>
+		{#if text.noControlReason}
+			<p class="fleet-nocontrol">{text.noControlReason}</p>
+		{/if}
+		{#if children.length}
+			<ul class="fleet-children">
+				{#each children as child}
+					{@render fleetNode(child)}
+				{/each}
+			</ul>
+		{/if}
+	</li>
+{/snippet}
+
+{#snippet fleetNode(node: FleetNode)}
+	{#if node.kind === "workflow"}
+		<!-- The fan-out is one node, collapsed by default: it can be sixteen rows, and the turn you are
+		     watching stays the panel's main content. `<details>` is this panel's own pattern (`:237`). -->
+		<li class="fleet-workflow" data-workflow={node.workflowId}>
+			<details>
+				<summary>{workflowLine(node)}</summary>
+				<ul class="fleet-children">
+					<!-- A workflow member is a leaf: `fleetGroups` collects it into the group rather than nesting
+					     it under a parent, so it takes the same row body as any other agent. -->
+					{#each node.rows as member}
+						{@render fleetRow(member, [])}
+					{/each}
+				</ul>
+			</details>
+		</li>
+	{:else}
+		{@render fleetRow(node.row, node.children)}
+	{/if}
+{/snippet}
 
 <aside class="activity-panel" id="flypi-activity" aria-label="Thinking and tool activity">
 	<!-- The sheet's only control, in both states: closed it is the peek line, open it stays at the top of the
@@ -220,6 +279,40 @@
 					<li data-status={task.status}>{taskLine(task)}</li>
 				{/each}
 			</ul>
+		</section>
+	{/if}
+
+	{#if availability === "available"}
+		<!-- The fleet is not a transcript block, so it is its own section rather than another `Entry` (D2):
+		     the activity count, the follow-newest scroll and the peek line keep answering to the turn alone.
+		     A row says in words which controls it lacks; none of them has one (decision 6, T46.6). -->
+		<section class="fleet-block" data-role="fleet-block">
+			<h2>Subagents</h2>
+			{#if fleet.length}
+				<ul class="fleet" data-role="fleet">
+					{#each fleet as node}
+						{@render fleetNode(node)}
+					{/each}
+				</ul>
+			{:else}
+				<!-- What a fresh root shows on day one. There is no approval dialog in flypi: a tool named on
+			     the ask-before-use list is refused outright (`src/agent/permission-gate.ts:22-29`), and
+			     `ensureSubagentDefaults` seeds all four subagent tools onto it — so the line names the file
+			     that decides it and promises no prompt (decision 8a).
+			     shortcut: `permission-gate.ts:26-29`'s own reason tells the model to have the user *add* the
+			     name, which is the opposite of `needsApproval`'s rule; this line follows the gate. -->
+				<p class="fleet-none" data-role="fleet-empty">
+					nothing yet — a tool named in permissions.askBeforeUse in .flypi/agent/settings.json is
+					refused, and a fresh root starts with all four subagent tools named there.
+				</p>
+			{/if}
+		</section>
+	{:else if availability === "unavailable"}
+		<!-- `unknown` renders nothing at all: it is the open question of a 5 s discovery window
+		     (`src/server/protocol.ts:564-576`), and a line about it is a spinner that answers nothing. -->
+		<section class="fleet-block" data-role="fleet-block">
+			<h2>Subagents</h2>
+			<p class="fleet-none" data-role="fleet-unavailable">subagents do not answer in this conversation.</p>
 		</section>
 	{/if}
 

@@ -195,6 +195,22 @@ details.thinking summary { cursor: pointer; color: var(--muted); font-size: 12px
 .tasks li { font-size: 13px; padding: 0.1rem 0; overflow-wrap: anywhere; }
 .tasks li[data-status="completed"] { color: var(--muted); }
 .tasks li[data-status="in_progress"] { color: var(--accent); }
+/* The subagent fleet (T46.5): the goal/checklist shape again — the panel's heading, no box, no separators.
+   Nothing here is a control and nothing is animated: a row cannot be steered, stopped or opened (decision 6,
+   and risk R7 — an `interrupted` row must not borrow a running state's look). */
+.fleet-block { margin: 0 0 0.75rem; }
+.fleet-none { margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+/* The same bounded box `.tasks` has, for the same reason: `.activity` is the panel's only scroller, and a
+   fan-out is the one list here that can be sixteen rows long. `hidden auto` — a row is a sentence. */
+.fleet { list-style: none; margin: 0; padding: 0; max-height: 30vh; overflow: hidden auto; }
+/* Indentation is the only thing that says "this one came out of that one", so it stays visible without
+   guides or borders; the nested list inherits the ceiling's scroll rather than getting its own. */
+.fleet ul { list-style: none; margin: 0; padding-left: 0.9rem; }
+.fleet li { font-size: 13px; padding: 0.1rem 0; overflow-wrap: anywhere; }
+.fleet .fleet-meta { color: var(--muted); font-size: 12px; }
+.fleet .fleet-meta::before { content: " · "; color: var(--muted); }
+.fleet-nocontrol { margin: 0; color: var(--muted); font-size: 11.5px; }
+.fleet-workflow > details > summary { font-size: 13px; }
 /* A config view — the settings files (ui/SettingsPanel.svelte) or the vault (ui/SecretsPanel.svelte). It
    replaces the chat and the activity column, so it takes both of their tracks (`grid-column: 3 / -1`) — the
    sidebar's gutter still resizes it. What is on screen is a list; a row's name opens the one modal. */
@@ -449,6 +465,8 @@ details.thinking summary { cursor: pointer; color: var(--muted); font-size: 12px
 	   because `.activity` is the panel's only scroller and the thing FollowNewest drives, so it must keep
 	   real height: on a phone the tool output is what you opened the sheet for. */
 	.tasks { max-height: min(16dvh, 6rem); }
+	/* The fleet gets the phone's tighter ceiling too — same scroller, same reason (#105). */
+	.fleet { max-height: min(16dvh, 6rem); }
 
 	/* ---- Tap targets ---------------------------------------------------------------------------- */
 	/* 44px for the icon buttons (the iOS minimum) and 40px for everything that is a row of text; the
