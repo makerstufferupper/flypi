@@ -1,8 +1,10 @@
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { flypiEventBus } from "../../src/agent/bus.ts";
+import { closeFleet, openFleet } from "../../src/agent/fleet.ts";
 import type { FlypiSession } from "../../src/agent/runtime.ts";
+import type { SubagentsFrame } from "../../src/server/protocol.ts";
 import { SessionRegistry, type CreateSession } from "../../src/server/session-registry.ts";
 import { startMemoryServer } from "../../src/memory/mcp.ts";
 import { setDigest } from "../../src/memory/recall.ts";
@@ -689,14 +691,15 @@ describe("the conversation's fleet store", () => {
 	 * view **while its session is being created**, which is where `@tintinweb/pi-subagents` emits it — inside
 	 * the first `session_start` (`$SA/src/index.ts:847`), which `createFlypiSession` fires from
 	 * `bindExtensions` (`src/agent/runtime.ts:277`). `after` is the hook for a test that wants to hand back a
-	 * session missing something a real one has.
+	 * session missing something a real one has, or to stamp something onto it; it is handed the conversation id
+	 * too, which is the only way a stub can emit on this conversation's own bus view.
 	 */
-	function announcing(root: string, authPath: string, after: (session: FlypiSession) => void = () => {}): CreateSession {
+	function announcing(root: string, authPath: string, after: (session: FlypiSession, conversationId: string) => void = () => {}): CreateSession {
 		const inner = stubCreateSession(root, () => [fauxAssistantMessage([fauxText("done")], { timestamp: 0 })], { authPath });
 		return async (options) => {
 			flypiEventBus().view(options.conversationId).emit("subagents:ready", {});
 			const session = await inner(options);
-			after(session);
+			after(session, options.conversationId);
 			return session;
 		};
 	}
@@ -810,6 +813,38 @@ describe("the conversation's fleet store", () => {
 		}
 	}, 20_000);
 
+	// A `createSession` that throws is a conversation that never was: it never reaches the map, so no teardown
+	// will ever reach `closeFleet` for it. The store `bind` opened before the create is then the one thing left
+	// routing an id nothing answers, and every retry of the failed `newSession`/`switchSession`/`fork` — a bad
+	// model, a missing credential — leaves another one for the life of the process.
+	it("drops the fleet store when the session it was opened for was never created", async () => {
+		const root = isolatedRoot();
+		let orphaned: string | undefined;
+		const registry = new SessionRegistry({
+			root,
+			createSession: async (options) => {
+				orphaned = options.conversationId;
+				// What the extension would say for a conversation whose session is about to fail. The row it
+				// mints is the marker that shows whether the store behind this id outlived the throw.
+				flypiEventBus().view(options.conversationId).emit("subagents:started", { id: "orphan", type: "general-purpose", description: "the create threw" });
+				throw new Error("no credential for the model you asked for");
+			},
+		});
+		try {
+			await expect(registry.create()).rejects.toThrow(/no credential/);
+			expect(registry.size).toBe(0);
+			expect(() => registry.fleetSnapshot(orphaned!)).toThrow(/unknown conversation/);
+			// And the store itself is gone rather than merely unreadable through the registry: what `openFleet`
+			// hands back for that id now is a fresh one, so the row above is nobody's fleet.
+			const fresh = openFleet(orphaned!, { push: () => {} });
+			expect(fresh.snapshot()).toEqual({ availability: "unknown", agents: {} });
+			closeFleet(orphaned!);
+		} finally {
+			registry.dispose();
+			rmSync(root, { recursive: true, force: true });
+		}
+	}, 20_000);
+
 	it("re-arms availability when the extensions are reloaded", async () => {
 		const h = await harness(toolTurn());
 		try {
@@ -826,6 +861,81 @@ describe("the conversation's fleet store", () => {
 			// And the window it just opened is a live one: the announcement that follows the rebind answers it.
 			flypiEventBus().view(conversation.id).emit("subagents:ready", {});
 			expect(h.registry.fleetSnapshot(conversation.id).availability).toBe("available");
+		} finally {
+			h.registry.dispose();
+			h.cleanup();
+		}
+	}, 20_000);
+
+	// The order inside `reloadExtensions`, and the only test that tells the two orders apart. A real reload
+	// re-binds the extensions, and the `session_start` that re-emits is what re-arrives at `subagents:ready`
+	// (`$SA/src/index.ts:847`) — so the announcement lands **during** the awaits, and the store has to have
+	// reopened its window before them. Rearm afterwards and the answer is already behind the store: availability
+	// is `unknown` when the reload returns and `unavailable` 5 s later, about a conversation that reloaded fine.
+	it("re-arms availability **before** the reload that re-announces the extension", async () => {
+		const root = isolatedRoot();
+		const registry = new SessionRegistry({
+			root,
+			createSession: announcing(root, join(root, ".flypi", "agent", "auth.json"), (session, conversationId) => {
+				// The re-announcement a rebind actually produces, stamped onto both calls so it arrives whichever
+				// half of the reload emits it. The real methods still run underneath.
+				const announce = () => flypiEventBus().view(conversationId).emit("subagents:ready", {});
+				const reload = session.reload.bind(session);
+				const bindExtensions = session.bindExtensions.bind(session);
+				Object.defineProperty(session, "reload", {
+					value: async () => {
+						announce();
+						return reload();
+					},
+					configurable: true,
+				});
+				Object.defineProperty(session, "bindExtensions", {
+					value: async (bindOptions: Parameters<FlypiSession["bindExtensions"]>[0]) => {
+						announce();
+						return bindExtensions(bindOptions);
+					},
+					configurable: true,
+				});
+			}),
+		});
+		try {
+			const conversation = await registry.create();
+			expect(registry.fleetSnapshot(conversation.id).availability).toBe("available");
+			await registry.reloadExtensions();
+			expect(registry.fleetSnapshot(conversation.id).availability).toBe("available");
+		} finally {
+			registry.dispose();
+			rmSync(root, { recursive: true, force: true });
+		}
+	}, 20_000);
+
+	// A conversation with no page on it is the common case — every tab-backgrounded chat, and ten of them means
+	// ten frames per `reloadExtensions()` arriving with nobody attached. The frame is invisible when there is no
+	// listener (that is the guard), so what is counted here is the one thing the push closure does before it has
+	// anything to hand over: it re-reads the store's snapshot. Zero reads is "no frame was built for nobody".
+	it("pushes a fleet frame only to a conversation somebody is watching", async () => {
+		const h = await harness(toolTurn());
+		try {
+			const conversation = await h.registry.create();
+			const reads = vi.spyOn(conversation.fleet, "snapshot");
+			const frames: SubagentsFrame[] = [];
+			expect(conversation.uiListeners.size).toBe(0);
+
+			flypiEventBus().view(conversation.id).emit("subagents:started", { id: "unwatched", type: "general-purpose", description: "nobody is attached" });
+			await new Promise((resolve) => setTimeout(resolve, 400)); // past the 250 ms window a changed row arms
+			expect(reads).not.toHaveBeenCalled();
+			expect(frames).toEqual([]);
+
+			// The same push, with a socket on the channel: the frame carries the fleet it read.
+			const detach = h.registry.attachUi(conversation.id, (frame) => {
+				if (frame.type === "subagents") frames.push(frame);
+			});
+			flypiEventBus().view(conversation.id).emit("subagents:started", { id: "watched", type: "general-purpose", description: "a page is attached" });
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			detach();
+			reads.mockRestore();
+			expect(frames).toHaveLength(1);
+			expect(frames[0]).toMatchObject({ type: "subagents", conversationId: conversation.id, agents: { watched: { description: "a page is attached" } } });
 		} finally {
 			h.registry.dispose();
 			h.cleanup();

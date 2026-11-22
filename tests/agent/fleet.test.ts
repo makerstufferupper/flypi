@@ -736,6 +736,31 @@ describe("FleetStore — routed by conversation over the real router", () => {
 		expect(pushes).toBe(1);
 	});
 
+	// Decision 6's precedence, proven through `seed` rather than through `reconstruct`: `seed` is the verb
+	// `src/server/session-registry.ts` calls while it binds a conversation, and it is the store — not the
+	// caller — that hands `reconstruct` the rows the bus already wrote. A `reconstruct` that merged an entry
+	// into a live row instead of skipping it still passes when `reconstruct` is called with `{}`; this is the
+	// order that reports a running agent as a finished one, and it is the order production reaches.
+	it("seed() will not rewrite a row the bus already minted", () => {
+		installFleetBus();
+		const id = "fleet-seed-precedence";
+		// The recorded resume (`resumeChain`): one id, a `completed` entry with a `result`, a `completedAt` and
+		// a `sessionFile` — the run *before* the one an agent going now would be in.
+		const resumed = "1126ec61-f442-4de";
+		const store = open(id);
+		emit(id, "subagents:started", { id: resumed, type: "coder", description: "the run going now" });
+		store.seed(entries.resumeChain);
+		const row = store.snapshot().agents[resumed]!;
+		expect(row.status).toBe("running");
+		expect(row.description).toBe("the run going now");
+		// Not one field of the entry landed on it — neither its finish nor its answer, and not the three
+		// fields only the entry carries.
+		expect(row.result).toBeUndefined();
+		expect(row.completedAt).toBeUndefined();
+		expect(row.sessionFile).toBeUndefined();
+		expect(row.handle).toBeUndefined();
+	});
+
 	// The third way anything reaches a closed store, and the one `src/server/session-registry.ts` uses while it
 	// builds a conversation: `seed` folds the session's persisted `subagents:record` entries in. A teardown that
 	// lands between the store opening and the seed has to be able to refuse it, or a store nobody routes to keeps

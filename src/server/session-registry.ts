@@ -439,9 +439,6 @@ export class SessionRegistry {
 		// (`$SA/src/index.ts:847`): a store that was not in the routing table yet drops the only announcement
 		// this conversation ever makes, and answers `unavailable` for a conversation that has the extension —
 		// wrongly, and for the rest of the conversation's life. Synchronous, so the invariant below stands.
-		// shortcut: a `createSession` that throws leaves this store behind (as it leaves `bus.ts:94`'s view
-		// entry) — the availability timer is unref'd and expires itself, the map entry does not. Upgrade: drop
-		// it where the failed create is handled, which is not here, because nothing here catches it.
 		installFleetBus();
 		const fleet = openFleet(id, {
 			// The unseq'd push channel, the same set `extensionUi` above pushes into: `src/server/index.ts:241`
@@ -449,6 +446,9 @@ export class SessionRegistry {
 			// snapshot. Reads `fleet` rather than being handed it, because the store's own `snapshot()` is the
 			// value the frame carries — safe only because opening a store never pushes (nothing has changed yet).
 			push: () => {
+				// Nobody watching: drop the frame. The snapshot is the recovery path for a page that was not
+				// attached (decision 11), so a frame with no listener to hand it to carries nothing anybody missed.
+				if (uiListeners.size === 0) return;
 				const { availability, agents } = fleet.snapshot();
 				for (const listener of uiListeners) listener({ type: "subagents", conversationId: id, availability, agents });
 			},
@@ -457,17 +457,28 @@ export class SessionRegistry {
 		const log = new EventLog<AgentSessionEvent>(this.options.logCapacity, this.now);
 		const listeners = new Set<EventListener>();
 		const messages = new Map<number, FlypiMessage>();
+		// The one step of `bind` that can fail, and it fails while there is no conversation to tear down: the
+		// store opened above is the only thing here with anything to release, and nothing above a rejection
+		// reaches `closeFleet`. Without this, every `newSession`/`switchSession`/`fork` that dies on a bad
+		// model or credential leaves a fleet store routing an id no conversation will ever answer again.
+		let session: FlypiSession;
+		try {
+			session = await this.createSession({
+				sessionManager,
+				conversationId: id,
+				onMemoryBlock: (block) => (memory.block = block),
+				extensionUi: extensionUi.uiContext,
+			});
+		} catch (error) {
+			closeFleet(id);
+			throw error;
+		}
 		const conversation: Conversation = {
 			id,
 			log,
 			listeners,
 			messages,
-			session: await this.createSession({
-				sessionManager,
-				conversationId: id,
-				onMemoryBlock: (block) => (memory.block = block),
-				extensionUi: extensionUi.uiContext,
-			}),
+			session,
 			extensionUi,
 			uiListeners,
 			fleet,
@@ -480,8 +491,8 @@ export class SessionRegistry {
 		// The fleet a **previous** process wrote down is on the session's own entries, and reading them needs the
 		// session, so the seed goes here: after the literal, before the insert. Reconstructing is a no-op for a
 		// fresh session, and it must not throw for a session that has no `sessionManager` on it at all (a test
-		// stub). The window the invariant below protects is the insert→driver pair, not this line: this region
-		// already awaits, two lines above.
+		// stub). The window the invariant below protects is the insert→driver pair, not this line: the only
+		// `await` above it is the session create, which is already over.
 		fleet.seed(conversation.session.sessionManager?.getBranch() ?? []);
 		// Invariant, and it is the two lines below that hold it: **no `await` may be introduced between them**,
 		// and the driver is created after this insert and before `seedHistory`. `turn` is a placeholder in the
