@@ -1,5 +1,5 @@
 {
- "note": "Verbatim `subagents:*` payloads, copied out of the recorded spike run\n.scratch/live/t46-spike-run.log. Nothing here was written by hand: every event names the log line its\npayload came from, and its `data` is that line's payload text. The harness logged payloads as\n`JSON.stringify(payload).slice(0, 400)` (.scratch/spike/t46-0-spike.ts:275), so anything over 400 chars\nis clipped *in the log*. Only :completed is (log:127); it is kept here as the logged prefix closed at\nits last complete top-level key (`tokens`), so every value stays a logged byte and nothing was invented\nto fill the clip — the clipped tail was `usage`, which no reducer arm reads.\n\nRecorded against pi-subagents 0.26.0 (log:39: `version=0.26.0 read from\n~/.pi/agent/npm/node_modules/@tintinweb/pi-subagents/package.json`), which is what was installed then;\nthe installed extension today is 0.26.2, whose `SubagentInfo`\n($SA/src/subagent-info.ts:76-95) also carries `depth`, `startedAt` and `completedAt?` on the lifecycle\npayloads. So the recorded :started and :completed carry no timestamp: that is the older payload shape,\nnot a reducer that lost one.\n\n`backgroundAgent` is one real background spawn end to end, and :started (log:112) precedes :created\n(log:113) — the arrival order recorded at log:137, and the order in 4/4 observed processes.\nDrop its :created row and it is an RPC-spawned agent: an RPC-spawned agent emits no top-level :created\nat all ($SA/docs/rpc.md:378).\n\n`usageOnlyChildren` are the two agents that never appeared in any other channel: the nested one at\nlog:179 (depth 2, parentAgentId set, no workflowId) and the workflow member at log:201, quoted at\n.scratch/live/t46-spike.md:231-234 (workflowId set, no parentAgentId, depth 1).\n\n`emptyPayloads` are literal: :ready and :disposed each emit `{}` ($SA/src/index.ts:847 and :1152).\n:steered, :failed, :disposed and :compacted never fired during the spike\n(.scratch/live/t46-spike.md:494-495), so those arms are read off the extension source instead.",
+ "note": "Verbatim `subagents:*` payloads, copied out of the recorded spike run\n.scratch/live/t46-spike-run.log. Nothing here was written by hand: every event names the log line its\npayload came from, and its `data` is that line's payload text. The harness logged payloads as\n`JSON.stringify(payload).slice(0, 400)` (.scratch/spike/t46-0-spike.ts:275), so anything over 400 chars\nis clipped *in the log*. Only :completed is (log:127), and it is the one payload this file had to\ncomplete: kept as the logged prefix closed at its last complete top-level key (`tokens`) **plus its\n`usage` block, whose bytes are genuinely not in the log** — the clip cuts it mid-`cost`. That block is\nthe extension's own payload shape, not an invention: log:127 emits `toSubagentInfo(record)`\n($SA/src/index.ts:515), whose `usage` is `toReportedUsage(record.lifetimeUsage)`\n($SA/src/subagent-info.ts:67,74,93), and the five numbers ahead of `cost` are read off the visible\nprefix (`input 4561, output 103, cacheRead 4574, cacheWrite 0, totalTokens 9238`). Only\n`cost.cacheWrite` and `cost.total` come from the shape rather than the bytes: they are 0 here as they\nare in every other payload of this run. Recorded bytes, then, except that `cost` — reconstructed from\nthe shipped payload shape and named here, because a fixture that looks uniform would lie. It is\nload-bearing: the reducer reads :completed's `usage` as the agent's **lifetime** total, and this\nagent's two :usage payloads are 4575 and 4663 tokens (log:125,126) against that 9238.\n\nRecorded against pi-subagents 0.26.0 (log:39: `version=0.26.0 read from\n~/.pi/agent/npm/node_modules/@tintinweb/pi-subagents/package.json`), which is what was installed then;\nthe installed extension today is 0.26.2, whose `SubagentInfo`\n($SA/src/subagent-info.ts:76-95) also carries `depth`, `startedAt` and `completedAt?` on the lifecycle\npayloads. So the recorded :started and :completed carry no timestamp: that is the older payload shape,\nnot a reducer that lost one. 0.26.2 also announces nested and workflow agents on the lifecycle\nchannels ($SA/src/index.ts:551-559, CHANGELOG.md:12, docs/rpc.md:171), which this run could not show.\nSo `usageOnlyChildren` are the two agents that reached *this recorded run's* bus in :usage and\nnowhere else; a test that wants the 0.26.2 shape feeds these same bytes on the :started channel —\nsame tree fields, newer channel.\n\n`backgroundAgent` is one real background spawn end to end, and :started (log:112) precedes :created\n(log:113) — the arrival order recorded at log:137, and the order in 4/4 observed processes.\nDrop its :created row and it is an RPC-spawned agent: an RPC-spawned agent emits no top-level :created\nat all ($SA/docs/rpc.md:378).\n\n`usageOnlyChildren` are the two agents that never appeared in any other channel of that run: the nested one at\nlog:179 (depth 2, parentAgentId set, no workflowId) and the workflow member at log:201, quoted at\n.scratch/live/t46-spike.md:231-234 (workflowId set, no parentAgentId, depth 1).\n\n`emptyPayloads` are literal: :ready and :disposed each emit `{}` ($SA/src/index.ts:847 and :1152).\n:steered, :failed, :disposed and :compacted never fired during the spike\n(.scratch/live/t46-spike.md:494-495), so those arms are read off the extension source instead.",
  "backgroundAgent": [
   {
    "channel": "subagents:started",
@@ -48,7 +48,7 @@
   },
   {
    "channel": "subagents:completed",
-   "log": "t46-spike-run.log:127 (the harness clipped this payload at 400 chars)",
+   "log": "t46-spike-run.log:127 (clipped at 400 chars; its `usage` block is completed from the payload shape — see `note`)",
    "data": {
     "id": "1cccd36f-2429-475",
     "type": "general-purpose",
@@ -61,6 +61,20 @@
      "input": 4561,
      "output": 103,
      "total": 4664
+    },
+    "usage": {
+     "input": 4561,
+     "output": 103,
+     "cacheRead": 4574,
+     "cacheWrite": 0,
+     "totalTokens": 9238,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
     }
    }
   }

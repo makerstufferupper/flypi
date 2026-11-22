@@ -3,13 +3,18 @@
  *
  * Every payload here is one the extension actually emitted: `tests/fixtures/subagents/events.json`
  * is copied out of `.scratch/live/t46-spike-run.log`, and the two children in it are the two agents
- * that reached the bus in `:usage` and nowhere else. That is the whole point of the file — a fleet
- * store keyed off `:started` alone shows a top-level agent and nothing under it, and the tree is what
- * the panel is for.
+ * that reached that run's bus in `:usage` and nowhere else — under 0.26.0 an owned child announced on
+ * no lifecycle channel at all (installed 0.26.2 does; `reduceFleet` has the refs). Either way the row
+ * has to read the tree right from whichever channel names the child first, and the tree is the panel.
  *
  * `now` is passed explicitly in these tests: the reducer stamps a timestamp only when the payload
  * carries none (see `reduceFleet`), and the recorded payloads are from 0.26.0, which carried none on
  * `:started`/`:completed`. Passing it keeps the assertions about time from depending on the clock.
+ *
+ * Two honest gaps, both written in the fixture's own `note`: its `:completed` carries a `usage` block the
+ * harness log clipped away, completed from the shipped payload shape rather than from logged bytes; and
+ * the run was 0.26.0, where a nested child reached this bus in `:usage` alone, so the 0.26.2 lifecycle
+ * payloads for those children are the recorded bytes on the channel 0.26.2 emits them on.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -48,6 +53,11 @@ function feed(events: readonly Recorded[], rows: Record<string, FleetRow> = {}):
 	let out: Record<string, FleetRow> = rows;
 	for (const event of events) out = reduceFleet(out, event.channel, event.data, NOW);
 	return out;
+}
+
+/** The `totalTokens` of a row's `usage`, which the reducer keeps verbatim and untyped. */
+function totalTokens(usage: unknown): number | undefined {
+	return typeof usage === "object" && usage !== null ? (usage as { totalTokens?: number }).totalTokens : undefined;
 }
 
 describe("reduceFleet — the recorded top-level spawn", () => {
@@ -95,7 +105,10 @@ describe("reduceFleet — the recorded top-level spawn", () => {
 		expect(row.model).toBe("macstrata/qwen3.8-flash-next-unsloth-ud-q4_k_xl");
 		expect(row.thinking).toBe("medium");
 		expect(row.requestedThinking).toBeUndefined();
-		expect(row.usage).toEqual(usageTop!.data.usage);
+		// The running row's `usage` is the `:usage` payload's own; the finished row's is the completion
+		// payload's lifetime total, which is the next test.
+		expect(feed([started!, usageTop!])[SPAWNED]!.usage).toEqual(usageTop!.data.usage);
+		expect(row.usage).toEqual(completed!.data.usage);
 		expect(row.status).toBe("completed");
 		expect(row.toolUses).toBe(1);
 		expect(row.durationMs).toBe(8517);
@@ -103,6 +116,23 @@ describe("reduceFleet — the recorded top-level spawn", () => {
 		expect(row.error).toBeUndefined();
 		// The recorded `:completed` carries no `completedAt` either; the row is stamped on the way in.
 		expect(row.completedAt).toBe(NOW);
+	});
+
+	it("a finished row reports the lifetime total, not the last :usage message", () => {
+		// `:usage` fires per assistant message and `:completed` carries the lifetime figure — the recorded
+		// agent's two messages totalled 4575 (log:125) then 4663 (log:126), and its `:completed` reports 9238
+		// (log:127), which is their sum. `$SA/src/index.ts:586-590`: the lifecycle events "carry spend once,
+		// at the end" and `:usage` is the live stream for "anyone keeping their own ledger", i.e. a sum. The
+		// row used to end at 4663: one message's spend, labelled the agent's.
+		const running = feed([started!, usageTop!]);
+		expect(totalTokens(running[SPAWNED]!.usage)).toBe(4575);
+		// log:126's payload, quoted into the test because the fixture carries only the first :usage.
+		const second = reduceFleet(running, usageTop!.channel, { ...usageTop!.data, usage: { ...(usageTop!.data.usage as object), input: 44, output: 45, cacheRead: 4574, totalTokens: 4663 } }, NOW);
+		expect(totalTokens(second[SPAWNED]!.usage)).toBe(4663);
+		const done = reduceFleet(second, completed!.channel, completed!.data, NOW);
+		expect(totalTokens(done[SPAWNED]!.usage)).toBe(9238);
+		// A completion that names no usage keeps the running row's, rather than erasing it.
+		expect(totalTokens(reduceFleet(second, completed!.channel, { id: SPAWNED, status: "completed" }, NOW)[SPAWNED]!.usage)).toBe(4663);
 	});
 
 	it("an RPC spawn is keyed with no :created at all", () => {
@@ -116,6 +146,9 @@ describe("reduceFleet — the recorded top-level spawn", () => {
 		expect(row.status).toBe("completed");
 		expect(row.result).toContain("2** markdown headings");
 		expect(row.isBackground).toBeUndefined();
+		// And the half of the name the filter above cannot prove: `:created` alone, for an id no row has,
+		// mints nothing (decision 15). Dropping it into the minting set has to cost this test its green.
+		expect(reduceFleet({}, created!.channel, { ...created!.data, id: "a-fresh-id" }, NOW)).toEqual({});
 	});
 
 	it("takes its status from the payload on :failed", () => {
@@ -174,6 +207,27 @@ describe("reduceFleet — the children that arrive in :usage alone", () => {
 		expect(row.status).toBe("running");
 	});
 
+	it("a child that announces on :started already knows where it sits in the tree", () => {
+		// 0.26.2: the parent's manager emits `:created`+`:started` for a nested or workflow agent
+		// ($SA/src/index.ts:551-559, `CHANGELOG.md:12`, $SA/docs/rpc.md:171), and `toSubagentInfo` puts
+		// `depth`, `parentAgentId` and `workflowId` on every lifecycle payload
+		// ($SA/src/subagent-info.ts:81-83). Reading only `type`/`description` there, with `depth` hardcoded
+		// to 1, mints this row as top level and leaves the tree flat until its first `:usage` — forever, if
+		// it never produces an assistant message. The payloads are the recorded children's bytes on the
+		// channel 0.26.2 carries them on; the fixture's `note` says which bytes are recorded.
+		const row = feed([{ channel: "subagents:started", data: { ...usageNested!.data } }])[NESTED]!;
+		expect(row.depth).toBe(2);
+		expect(row.parentAgentId).toBe("331f4a93-a695-40f");
+		expect(row.workflowId).toBeUndefined();
+		expect(row.status).toBe("running");
+		expect(row.startedAt).toBe(NOW);
+		// A workflow member is a `workflowId` and a depth, and no parent (`t46-spike.md:241-245`).
+		const member = feed([{ channel: "subagents:started", data: { ...usageWorkflow!.data } }])[MEMBER]!;
+		expect(member.workflowId).toBe("wf_b69b778d3ecf");
+		expect(member.depth).toBe(1);
+		expect(member.parentAgentId).toBeUndefined();
+	});
+
 	it("fills a row from :usage without overwriting what a lifecycle event already said", () => {
 		const rows = feed([started!, usageTop!]);
 		expect(rows[SPAWNED]!.description).toBe("read SPIKE.md");
@@ -183,6 +237,12 @@ describe("reduceFleet — the children that arrive in :usage alone", () => {
 		expect(after[SPAWNED]!.status).toBe("completed");
 		expect(after[SPAWNED]!.completedAt).toBe(NOW);
 		expect(after[SPAWNED]!.usage).toEqual(usageTop!.data.usage);
+		// The non-clobber is only observable when the two payloads *disagree*, and every recorded pair for
+		// this spawn agrees — which is how the guard survived being deleted. Here they disagree, and the row
+		// keeps the name the lifecycle event gave it.
+		const renamed = reduceFleet(rows, usageTop!.channel, { ...usageTop!.data, type: "researcher", description: "renamed by a later payload" }, NOW);
+		expect(renamed[SPAWNED]!.description).toBe("read SPIKE.md");
+		expect(renamed[SPAWNED]!.type).toBe("general-purpose");
 	});
 });
 
@@ -226,6 +286,20 @@ describe("reduceFleet — what it refuses to do", () => {
 		for (const event of [created!, completed!, { ...completed!, channel: "subagents:failed" } as Recorded, { channel: "subagents:steered", data: { id: SPAWNED, message: "x" } } as Recorded]) {
 			expect(reduceFleet({}, event.channel, event.data, NOW)).toEqual({});
 		}
+	});
+
+	it("a name the fleet object merely inherits never mints a row", () => {
+		// The gate asked `rows[id]`, and `rows["__proto__"]`, `rows["constructor"]` and `rows["toString"]` are
+		// all truthy off a plain object, so those ids walked straight past the gate and patched a row into
+		// existence on a channel that must never create one. No UUID reads like that today; T46.4.3 keys
+		// rows off ids read out of persisted session entries, which is transcript content.
+		const rows: Record<string, FleetRow> = {};
+		for (const id of ["__proto__", "constructor", "toString"]) {
+			expect(reduceFleet(rows, "subagents:steered", { id, message: "x" }, NOW)).toBe(rows);
+			expect(reduceFleet(rows, "subagents:completed", { id, status: "completed" }, NOW)).toBe(rows);
+			expect(reduceFleet(rows, "subagents:created", { id, type: "general-purpose" }, NOW)).toBe(rows);
+		}
+		expect(Object.keys(rows)).toHaveLength(0);
 	});
 
 	it("keeps the caller's object when an event changes nothing", () => {

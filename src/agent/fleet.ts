@@ -43,17 +43,25 @@ export interface FleetRow {
 	requestedThinking?: string;
 	handle?: string;
 	alias?: string;
-	/** The payload's `usage`, verbatim (`$SA/src/index.ts:616`): a pi `Usage` with its `cost`. */
+	/**
+	 * The payload's `usage`, verbatim (`$SA/src/index.ts:616`): a pi `Usage` with its `cost`. Per message
+	 * while the agent runs; a completion payload overwrites it with the **lifetime** total, because `:usage`
+	 * is the per-message ledger (`$SA/src/index.ts:586-590`: the lifecycle events "carry spend once, at the
+	 * end"). In 0.26.2 `usage` **includes the agents below it** — which is why the extension added `ownUsage`
+	 * (`$SA/CHANGELOG.md:26`) — so summing `FleetRow.usage` down a tree double counts, and nobody must.
+	 */
 	usage?: unknown;
+	/** 0.26.2's payload carries it; `:usage` never does, so absent there it is this clock at first hearing. */
 	startedAt?: number;
+	/** As `startedAt`: the completion payload's own when it carries one, else this clock on arrival. */
 	completedAt?: number;
 	durationMs?: number;
 	toolUses?: number;
 	result?: string;
 	error?: string;
+	/** When flypi **noticed** the steer: no `:steered` payload in any version carries a time (`$SA/src/index.ts:619,3114`). */
 	steeredAt?: number;
 	isBackground?: boolean;
-	interrupted?: boolean;
 }
 
 const STARTED = "subagents:started";
@@ -99,19 +107,22 @@ function blankRow(id: string): FleetRow {
  * builder does it (`toSubagentInfo(record, now = Date.now())`, `$SA/src/subagent-info.ts:64`): a steer
  * carries no time in either shape (`$SA/src/index.ts:619` full, `:3114,3120` `{id,message}`), and
  * `:usage` carries none at all (`:603-617`), so a child that appears only there has no timestamp but
- * the one this process supplies. Read those as "when we first heard of it", not as its spawn time.
+ * the one this process supplies. Read those as "when we first heard of it", not as its spawn time. The
+ * store must pass that clock rather than take the default: two events in one tick would otherwise differ
+ * by milliseconds, and the coalescer reads any changed patch as a reason to push.
  *
- * `:usage` is the tree backstop, and the reason is worth getting right. Not because the lifecycle
- * events are top-level-only — they are not: the `if (!isTopLevelAgent(record)) return;` at
- * `$SA/src/index.ts:521` sits *after* the `:completed`/`:failed` emit at `:515` and gates only the
- * transcript entry, the notification and the widget, and `$SA/docs/rpc.md:171` says the lifecycle
- * events fire for nested and workflow agents too. The reason is that this process never *receives* them
- * for a child: a subagent session re-activates this extension with a manager of its own
- * (`$SA/src/index.ts:625-631`, `session.bindExtensions` at `$SA/src/agent-runner.ts:1327`), and that
- * child session's loader was handed no event bus, so it minted one (`src/agent/bus.ts:24-31`) and every
- * emit the child's extension makes stays inside it. Observed: `.scratch/live/t46-spike.md:220-223`,
- * `started=1 created=1 usage=10 completed=1` for a run that fanned out two levels deep — the nested id
- * appears in `:usage` payloads and nowhere else. A store keyed off `:started` alone shows one agent.
+ * `:usage` is the tree backstop, and the reason is version-bound, so it is written down as one. Under
+ * **0.26.0** — the version these fixtures were recorded against — an owned child announced nothing:
+ * `.scratch/live/t46-spike.md:220-223` counts `started=1 created=1 usage=10 completed=1` for a run that
+ * fanned out two levels deep. Under **0.26.2, which is what is installed**, the *parent's* manager
+ * announces nested and workflow agents on this conversation's bus: `$SA/src/index.ts:551-559` emits
+ * `:created`+`:started` for a non-top-level record and `:515` the `:completed`/`:failed`, both ahead of
+ * the `:521` guard; `CHANGELOG.md:12` calls it a behavior change and `docs/rpc.md:171` documents it.
+ * What is true of both versions is that the child's *own* activation is deaf to us:
+ * `$SA/src/agent-runner.ts:1008` builds the child's loader with no `eventBus`, so pi mints it one
+ * (`extensions/loader.js:559`), and the spike captured `bus3/bus5(child)` with nothing on them
+ * (`.scratch/live/t46-spike-run.log:223`). `:usage` is the backstop that must **stay** — for an agent that
+ * emits usage and no lifecycle, or a host running the older extension — not the only route in.
  */
 export function reduceFleet(rows: Readonly<Record<string, FleetRow>>, channel: string, data: unknown, now = Date.now()): Record<string, FleetRow> {
 	const event = asRecord(data);
@@ -119,11 +130,15 @@ export function reduceFleet(rows: Readonly<Record<string, FleetRow>>, channel: s
 	// treated every `subagents:*` payload as an agent record would key a row named `undefined` (R1).
 	const id = text(event.id);
 	if (id === undefined) return rows;
-	const known = rows[id];
+	// `hasOwnProperty`, not `rows[id]`: `rows["__proto__"]`, `"constructor"` and `"toString"` are truthy off
+	// any object, and this is the gate that keeps a non-minting channel from creating a row. Unreachable
+	// from UUIDs today; T46.4.3 keys rows from ids read out of persisted session entries, which is
+	// transcript content.
+	const known = Object.prototype.hasOwnProperty.call(rows, id);
 	// Only these two mint a row (decision 15): `:started` precedes `:created` in 4/4 observed processes and
 	// an RPC-spawned agent emits no `:created` at all (`$SA/docs/rpc.md:378`), so the key set has to be the
 	// events every spawn emits — and `:usage` is the one every agent emits. The rest may only enrich.
-	if (known === undefined && channel !== STARTED && channel !== USAGE) return rows;
+	if (!known && channel !== STARTED && channel !== USAGE) return rows;
 	const row = rows[id] ?? blankRow(id);
 
 	const patch: Partial<FleetRow> = {};
@@ -142,6 +157,12 @@ export function reduceFleet(rows: Readonly<Record<string, FleetRow>>, channel: s
 			set("type", text(event.type));
 			set("description", text(event.description));
 			set("status", "running");
+			// The tree fields are on every lifecycle payload in 0.26.2 (`$SA/src/subagent-info.ts:81-83`) and
+			// an owned child announces here (`$SA/src/index.ts:551-559`), so a nested child must not mint as
+			// top-level and stay flat until a `:usage` that may never come.
+			set("depth", count(event.depth) ?? row.depth);
+			set("parentAgentId", text(event.parentAgentId));
+			set("workflowId", text(event.workflowId));
 			set("startedAt", count(event.startedAt) ?? row.startedAt ?? now);
 			break;
 		}
@@ -185,6 +206,9 @@ export function reduceFleet(rows: Readonly<Record<string, FleetRow>>, channel: s
 			set("toolUses", count(event.toolUses));
 			set("result", text(event.result));
 			set("error", text(event.error));
+			// The lifetime total, and it wins over the running row's last per-message `:usage` — see the
+			// `usage` field. A payload that carries no usage object leaves the row's own value alone.
+			set("usage", typeof event.usage === "object" && event.usage !== null ? event.usage : undefined);
 			break;
 		}
 		case STEERED: {
