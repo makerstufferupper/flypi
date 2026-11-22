@@ -1,0 +1,169 @@
+/**
+ * What the fleet list would show, decided without a page (T46.5.2).
+ *
+ * No component and no DOM here, because every fact this module owns is a pure-data question, and two of
+ * them are only true because of what T46.4 measured live on a real daemon: a workflow fan-out arrives
+ * **atomically in one frame**, so the render order has to come from `startedAt` and never from key or
+ * arrival order; and a nested child can land **5.9 s** after its parent, so a row whose parent is absent
+ * has to render at top level instead of vanishing. The third reason this is a module rather than markup is
+ * the `ui/**` branch floor — the row text is composed here, where a test can reach it without rendering
+ * (`ui/ActivityPanel.svelte`'s own comment on interpolated multi-branch text says the same).
+ */
+import { describe, expect, it } from "vitest";
+import { fleetGroups, fleetRowText, type FleetNode } from "./fleet-view.ts";
+import type { FleetRow, SubagentsSnapshot } from "../../src/server/protocol.ts";
+
+const noControl = "a nested or workflow agent cannot be steered or stopped by the host";
+
+const row = (over: Partial<FleetRow> = {}): FleetRow => ({
+	id: "a1",
+	type: "general-purpose",
+	description: "",
+	status: "running",
+	depth: 1,
+	...over,
+});
+
+const snapshot = (agents: Record<string, FleetRow>): SubagentsSnapshot => ({ availability: "available", agents });
+
+/** What one rendered node is called: its agent id, or the workflow it groups. */
+const label = (node: FleetNode): string => (node.kind === "agent" ? node.row.id : `workflow:${node.workflowId}`);
+
+const labels = (nodes: FleetNode[]): string[] => nodes.map(label);
+
+type AgentNode = Extract<FleetNode, { kind: "agent" }>;
+type WorkflowNode = Extract<FleetNode, { kind: "workflow" }>;
+
+describe("fleetGroups", () => {
+	it("has nothing to show before a snapshot arrives", () => {
+		expect(fleetGroups(undefined)).toEqual([]);
+		expect(fleetGroups(snapshot({}))).toEqual([]);
+	});
+
+	// Carried fact 1: the whole fan-out arrives in one frame, keyed by agent id, with no order field.
+	it("renders a one-frame fan-out in startedAt order, not key order", () => {
+		const nodes = fleetGroups(
+			snapshot({
+				b: row({ id: "b", startedAt: 4000 }),
+				d: row({ id: "d", startedAt: 1000 }),
+				a: row({ id: "a", startedAt: 3000 }),
+				c: row({ id: "c", startedAt: 2000 }),
+			}),
+		);
+		// Key order is b,d,a,c and id order is a,b,c,d; only one of the three is when they started.
+		expect(labels(nodes)).toEqual(["d", "c", "a", "b"]);
+	});
+
+	it("keeps a row that never reported startedAt, at the front", () => {
+		const nodes = fleetGroups(snapshot({ b: row({ id: "b", startedAt: 1000 }), noStart: row({ id: "noStart" }) }));
+		expect(labels(nodes)).toEqual(["noStart", "b"]);
+	});
+
+	it("nests a child under its parent, two deep", () => {
+		const nodes = fleetGroups(
+			snapshot({
+				g: row({ id: "g", parentAgentId: "c", depth: 3, startedAt: 3000 }),
+				c: row({ id: "c", parentAgentId: "p", depth: 2, startedAt: 2000 }),
+				p: row({ id: "p", startedAt: 1000 }),
+			}),
+		);
+		expect(labels(nodes)).toEqual(["p"]);
+		const parent = nodes[0] as AgentNode;
+		expect(labels(parent.children)).toEqual(["c"]);
+		const child = parent.children[0] as AgentNode;
+		expect(labels(child.children)).toEqual(["g"]);
+	});
+
+	// Carried fact 2: the child can arrive long after the parent — or with no parent row at all.
+	it("renders an orphan whose parentAgentId names nobody at top level", () => {
+		const nodes = fleetGroups(
+			snapshot({
+				orphan: row({ id: "orphan", parentAgentId: "gone", depth: 2, startedAt: 5000 }),
+				other: row({ id: "other", startedAt: 1000 }),
+			}),
+		);
+		expect(labels(nodes)).toEqual(["other", "orphan"]);
+		expect((nodes[0] as AgentNode).children).toEqual([]);
+	});
+
+	it("collects a workflow's members into one node, and never makes one a parent's child", () => {
+		const nodes = fleetGroups(
+			snapshot({
+				m3: row({ id: "m3", workflowId: "wf", parentAgentId: "p", depth: 1, startedAt: 3000 }),
+				m1: row({ id: "m1", workflowId: "wf", depth: 1, startedAt: 1000 }),
+				p: row({ id: "p", startedAt: 500 }),
+				m2: row({ id: "m2", workflowId: "wf", depth: 1, startedAt: 2000 }),
+			}),
+		);
+		// The group takes the place of its earliest member, so it interleaves with the agents by startedAt.
+		expect(labels(nodes)).toEqual(["p", "workflow:wf"]);
+		const group = nodes[1] as WorkflowNode;
+		expect(group.rows.map((member) => member.id)).toEqual(["m1", "m2", "m3"]);
+		expect((nodes[0] as AgentNode).children).toEqual([]); // m3 named p, and stayed in the group
+	});
+
+	it("adds a member that arrives later to the same workflow node", () => {
+		const nodes = fleetGroups(
+			snapshot({
+				m2: row({ id: "m2", workflowId: "wf", depth: 1, startedAt: 2000 }),
+				m1: row({ id: "m1", workflowId: "wf", depth: 1, startedAt: 1000 }),
+				m3: row({ id: "m3", workflowId: "wf", depth: 1, startedAt: 3000 }),
+				m4: row({ id: "m4", workflowId: "wf", depth: 1, startedAt: 9000 }),
+			}),
+		);
+		expect(labels(nodes)).toEqual(["workflow:wf"]);
+		expect((nodes[0] as WorkflowNode).rows.map((member) => member.id)).toEqual(["m1", "m2", "m3", "m4"]);
+	});
+});
+
+describe("fleetRowText", () => {
+	it("titles the row by its type, or subagent until an event names one", () => {
+		expect(fleetRowText(row({ type: "researcher", description: "reads the repo" })).title).toBe("researcher · reads the repo");
+		expect(fleetRowText(row({ type: "", description: "" })).title).toBe("subagent");
+	});
+
+	it("shows status and the elapsed time the row measured", () => {
+		expect(fleetRowText(row({ status: "completed", durationMs: 2500 })).meta).toBe("completed · 2.5s");
+		expect(fleetRowText(row({ status: "completed", startedAt: 1000, completedAt: 3500 })).meta).toBe("completed · 2.5s");
+	});
+
+	it("prints interrupted, and no elapsed when the row timed neither way", () => {
+		expect(fleetRowText(row({ status: "interrupted", startedAt: 1000 })).meta).toBe("interrupted");
+		expect(fleetRowText(row({ status: "interrupted", completedAt: 3500 })).meta).toBe("interrupted");
+	});
+
+	it("shows model, thinking, tool uses and cost when the row carries them", () => {
+		const text = fleetRowText(
+			row({
+				status: "completed",
+				model: "lmstudio/qwen",
+				thinking: "off",
+				requestedThinking: "low",
+				toolUses: 3,
+				usage: { totalTokens: 8333, cost: 0.01 },
+			}),
+		);
+		expect(text.meta).toBe("completed · lmstudio/qwen · low → off · 3 tool uses · $0.0100");
+	});
+
+	it("shows one thinking level when nothing was clamped, and none when either is absent", () => {
+		expect(fleetRowText(row({ model: "a/b", thinking: "medium", requestedThinking: "medium" })).meta).toBe("running · a/b · medium");
+		expect(fleetRowText(row({ model: "a/b", thinking: "medium" })).meta).toBe("running · a/b");
+		expect(fleetRowText(row({ model: "a/b", requestedThinking: "medium" })).meta).toBe("running · a/b");
+	});
+
+	// T46.4 live row 3: a real completed child carried `cost: null`. A column that printed it anyway would
+	// say "$0.00" on every row of every route that prices nothing.
+	it("omits the cost unless the provider priced it", () => {
+		expect(fleetRowText(row({ usage: { totalTokens: 8333, cost: null } })).meta).toBe("running");
+		expect(fleetRowText(row()).meta).toBe("running");
+		expect(fleetRowText(row({ usage: { cost: 0.01 } })).meta).toBe("running · $0.0100");
+	});
+
+	it("names the unavailable controls exactly when the row has no handle", () => {
+		expect(fleetRowText(row({ handle: "handle-1", depth: 1 })).noControlReason).toBe("");
+		expect(fleetRowText(row({ parentAgentId: "p", depth: 2 })).noControlReason).toBe(noControl);
+		// A workflow member runs at depth 1 and still answers to no host-side control: `handle` decides.
+		expect(fleetRowText(row({ workflowId: "wf", depth: 1 })).noControlReason).toBe(noControl);
+	});
+});
