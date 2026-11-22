@@ -104,9 +104,10 @@ async function mountFleet(
 const available = (agents: Record<string, FleetRow>) => ({ availability: "available" as const, agents });
 
 /**
- * The tree the panel is asked to draw: a top-level agent with a handle, its child with a clamped thinking
- * level and no handle, that child's own child interrupted mid-run, and a two-member workflow fan-out that
- * arrived in the same frame. Key order is deliberately not start order.
+ * The tree the panel is asked to draw: a top-level agent, its child with a clamped thinking
+ * level, that child's own child interrupted mid-run, and a two-member workflow fan-out that
+ * arrived in the same frame. Key order is deliberately not start order. No row carries a `handle`, because
+ * none of the 12 rows T46.5 live captured did — ownership is `parentAgentId`/`workflowId`, not `handle`.
  */
 const tree = {
 	m2: row({ id: "m2", workflowId: "wf", type: "general-purpose", status: "running", startedAt: 5000 }),
@@ -125,7 +126,7 @@ const tree = {
 		startedAt: 2000,
 	}),
 	m1: row({ id: "m1", workflowId: "wf", type: "general-purpose", status: "completed", startedAt: 4000 }),
-	p: row({ id: "p", type: "general-purpose", description: "plans the work", status: "running", handle: "handle-p", startedAt: 1000, sessionFile: HOST_PATH }),
+	p: row({ id: "p", type: "general-purpose", description: "plans the work", status: "running", startedAt: 1000, sessionFile: HOST_PATH }),
 };
 
 const section = () => document.querySelector<HTMLElement>("[data-role='fleet-block']");
@@ -268,8 +269,8 @@ describe("the fleet section", () => {
 	});
 
 	// Decision 6: the reason line is the only control-shaped thing T46.5 renders, and it is rendered exactly
-	// when the row has no handle — so both arms of it are on the page at once.
-	it("says which controls are missing, on the rows that have no handle", async () => {
+	// when a parent or a workflow owns the row — so both arms of it are on the page at once.
+	it("says which controls are missing, on the rows a parent or a workflow owns", async () => {
 		await mountFleet(available(tree));
 		expect(parts("c").noControl).toBe(NO_CONTROL);
 		expect(parts("m1").noControl).toBe(NO_CONTROL);

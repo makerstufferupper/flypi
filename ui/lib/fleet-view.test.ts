@@ -185,7 +185,9 @@ describe("fleetRowText", () => {
 				thinking: "off",
 				requestedThinking: "low",
 				toolUses: 3,
-				usage: { totalTokens: 8333, cost: 0.01 },
+				// pi's `Cost` object, which is what the wire actually carries (`protocol.ts:556` keeps `Usage`
+				// verbatim; T46.5 live read `"cost":{"input":0,…,"total":0}` on all 12 rows).
+				usage: { totalTokens: 8333, cost: { input: 0.007, output: 0.003, total: 0.01 } },
 			}),
 		);
 		expect(text.meta).toBe("completed · lmstudio/qwen · low → off · 3 tool uses · $0.0100");
@@ -197,18 +199,42 @@ describe("fleetRowText", () => {
 		expect(fleetRowText(row({ model: "a/b", requestedThinking: "medium" })).meta).toBe("running · a/b");
 	});
 
-	// T46.4 live row 3: a real completed child carried `cost: null`. A column that printed it anyway would
-	// say "$0.00" on every row of every route that prices nothing.
+	// T46.4 live row 3: a real completed child carried `cost: null`. T46.5 live: pi's `cost` is a **`Cost`
+	// object** and every one of 12 rows reported `total: 0`. Both shapes mean "this route priced nothing"
+	// (LM Studio, the free LAN model), and a column that printed either would say "$0.00" on every row.
 	it("omits the cost unless the provider priced it", () => {
 		expect(fleetRowText(row({ usage: { totalTokens: 8333, cost: null } })).meta).toBe("running");
 		expect(fleetRowText(row()).meta).toBe("running");
+		expect(fleetRowText(row({ usage: { totalTokens: 8000, cost: null } })).meta).toBe("running");
+		// An unpriced `Cost` object is the shape this server sends: no segment, not `$0.0000`.
+		expect(fleetRowText(row({ usage: { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } })).meta).toBe(
+			"running",
+		);
+		// A price that is not a finite number is unpriced too: `costOf` passes a bare number straight through.
+		expect(fleetRowText(row({ usage: { cost: Number.NaN } })).meta).toBe("running");
+		expect(fleetRowText(row({ usage: { cost: Number.POSITIVE_INFINITY } })).meta).toBe("running");
+		// The legacy form `src/shared/transcript.ts:211-214 costOf` also accepts: a bare number.
 		expect(fleetRowText(row({ usage: { cost: 0.01 } })).meta).toBe("running · $0.0100");
 	});
 
-	it("names the unavailable controls exactly when the row has no handle", () => {
+	// A priced `Cost` object is the case the wire sends and T46.5 live proved unreachable: the price lives at
+	// `usage.cost.total`, and reading `usage.cost` as a number made every real row "unpriced".
+	it("prices a completed row from the Cost object the wire carries", () => {
+		expect(fleetRowText(row({ status: "completed", usage: { totalTokens: 8310, cost: { input: 0.002, output: 0.0011, total: 0.0031 } } })).meta).toBe(
+			"completed · $0.0031",
+		);
+	});
+
+	// T46.5 live refuted the `handle` discriminator: **0 of 12** real rows carried one, top-level included, so
+	// keying this on `handle` told the operator that a plain top-level agent "cannot be steered or stopped".
+	// What decides it is what the extension refuses: `rpc:steer`/`rpc:stop` work on a top-level agent and
+	// reject an owned one (`$SA/docs/rpc.md:102` `assertOwned`; `$SA/src/agent-manager.ts:141-145`).
+	it("names the unavailable controls exactly when a parent or a workflow owns the row", () => {
+		// A top-level agent with no handle — the shape every real row had — is steerable and stoppable.
+		expect(fleetRowText(row({ depth: 1 })).noControlReason).toBe("");
 		expect(fleetRowText(row({ handle: "handle-1", depth: 1 })).noControlReason).toBe("");
 		expect(fleetRowText(row({ parentAgentId: "p", depth: 2 })).noControlReason).toBe(noControl);
-		// A workflow member runs at depth 1 and still answers to no host-side control: `handle` decides.
+		// A workflow member runs at depth 1 and still answers to no host-side control.
 		expect(fleetRowText(row({ workflowId: "wf", depth: 1 })).noControlReason).toBe(noControl);
 	});
 });

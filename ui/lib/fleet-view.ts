@@ -14,6 +14,10 @@
  * Types only from the server, so nothing of `src/server/*` enters the browser bundle.
  */
 import type { FleetRow, SubagentsSnapshot } from "../../src/server/protocol.ts";
+// A value import, unlike the type-only one above, and deliberately so: `src/shared/transcript.ts` is already
+// in the browser bundle (`ui/lib/app-state.svelte.ts:15`), and pricing a row twice — here and in the sidebar
+// — is exactly the drift that file's `costOf` exists to prevent.
+import { usageOf } from "../../src/shared/transcript.ts";
 
 /** The plain-English reason a row carries no steer or stop control (plan decision 10; T46.6 owns controls). */
 const NO_CONTROL = "a nested or workflow agent cannot be steered or stopped by the host";
@@ -102,10 +106,13 @@ export function fleetRowText(row: FleetRow): { title: string; meta: string; noCo
 	]
 		.filter(Boolean)
 		.join(" · ");
-	// Read off `handle`, never off `depth`: a nested or workflow child carries no handle and no
-	// sessionFile ($SA/src/agent-manager.ts:598-604), and a row must not claim a control the host cannot
-	// honour for it.
-	return { title, meta, noControlReason: row.handle === undefined ? NO_CONTROL : "" };
+	// The extension's own discriminator, not `handle`: `isTopLevelAgent = parentAgentId === undefined &&
+	// workflowId === undefined` ($SA/src/agent-manager.ts:141-145), which is what `rpc:steer` and `rpc:stop`
+	// test before answering ($SA/docs/rpc.md:102, `assertOwned`). `handle` was the plan's guess and live
+	// refuted it — 0 of 12 real rows carried one, top-level included (.scratch/live/t46-5-live.md), so keying
+	// this off `handle` told the operator that a plain top-level agent cannot be steered or stopped.
+	const owned = row.parentAgentId !== undefined || row.workflowId !== undefined;
+	return { title, meta, noControlReason: owned ? NO_CONTROL : "" };
 }
 
 /**
@@ -142,18 +149,22 @@ function thinking(row: FleetRow): string {
 }
 
 /**
- * The price, only when the provider priced it. T46.4 measured `cost: null` on a real completed child and
- * every route in use prices nothing, so an unpriced row gets **no** cost segment — not `$0.00` forever, not
- * a `—` on every line. The precision is `formatUsage`'s (`src/shared/transcript.ts:384`), so a row and the
- * sidebar cannot round the same number apart.
+ * The price, only when the provider priced it. The wire hands pi's `Usage` verbatim (`protocol.ts:556`
+ * `Type.Unknown()`) and pi's `cost` is a **`Cost` object**: T46.5 live read `"cost":{"input":0,…,"total":0}`
+ * on every one of 12 rows, never a number. So the value is read with the house accessor, `costOf` behind
+ * `src/shared/transcript.ts:193-214 usageOf` — a number, or an object with a numeric `total` — which is also
+ * what the sidebar prices with, so a row and a message cannot round the same number apart. An unpriced row
+ * gets **no** cost segment: T46.4 measured `cost: null` on a real completed child and every route in use here
+ * prices nothing (LM Studio, the free LAN model), so a `$0.0000` on every line is the misleading zero plan
+ * decision 4 rejected — hence `> 0`, not merely "was a number". The precision is `formatUsage`'s
+ * (`src/shared/transcript.ts:384`).
  */
 function cost(row: FleetRow): string {
-	// `usage` is pi's own `Usage` kept verbatim, so it arrives as `unknown` (protocol.ts:556).
-	const value = (row.usage as { cost?: unknown } | undefined)?.cost;
-	return priced(value) ? `$${value.toFixed(4)}` : "";
+	const total = usageOf(row.usage)?.cost;
+	return priced(total) ? `$${total.toFixed(4)}` : "";
 }
 
-/** A number the provider actually reported: `null`, `NaN` and a stringified price are all "unpriced". */
-function priced(value: unknown): value is number {
-	return Number.isFinite(value);
+/** A price the provider actually charged: no `usage`, a `null`, a `0` and a non-finite number are all "unpriced". */
+function priced(value: number | undefined): value is number {
+	return value !== undefined && Number.isFinite(value) && value > 0;
 }
