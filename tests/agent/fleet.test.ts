@@ -759,10 +759,12 @@ describe("FleetStore — routed by conversation over the real router", () => {
  * ungated by `reportUsage`), so a sixteen-agent fan-out is a frame every 200 ms unless something throttles it
  * (plan decision 8). The store's answer is one trailing 250 ms window.
  *
- * Three tests, because a coalescer fails in three different ways and each test is the only one that sees one
- * of them. Counting pushes alone cannot see any of it — a coalescer that swallows every push has a perfect
- * push count — so each test also reads what the push handed its reader (`push()` takes nothing; the reader
- * re-reads `snapshot()`, which is the value the frame carries).
+ * Six tests, because a coalescer fails in more ways than one and each test here is the only one that sees one
+ * of them: one window folding two changes, a change after the window, a change that is no change at all, a
+ * window outliving the store, a stream that never pauses (the starvation decision 8 exists for), and the frame
+ * a `:ready` inside an open window costs. Counting pushes alone cannot see any of it — a coalescer that
+ * swallows every push has a perfect push count — so each test also reads what the push handed its reader
+ * (`push()` takes nothing; the reader re-reads `snapshot()`, which is the value the frame carries).
  *
  * The window is **250 ms wide and fixed**: it is armed by the first change and not pushed along by the ones
  * after it, so a busy fleet still reports every quarter second rather than starving. The tests therefore
@@ -842,6 +844,28 @@ describe("FleetStore — one push per 250 ms window", () => {
 		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
 	});
 
+	// The reason decision 8 exists at all, and the case a re-arming debounce passes every other test in this
+	// file with while it starves a live panel: `subagents:usage` is emitted once per assistant message per agent
+	// (`.scratch/plans/t46-4-plan.md` decision 8 — 16 agents is a frame every ~200 ms otherwise), so a stream
+	// that never pauses is the normal case for a busy fleet, not an edge. A **fixed** window reports it every
+	// `PUSH_WINDOW`; a debounce restarted by each arriving event never expires and reports it never.
+	it("pushes every window while events keep arriving faster than the window", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		const { frames } = tracking("fleet-coalesce-busy");
+		// `model` alternates because the no-op test is the reducer's identity: a repeat of the same payload
+		// folds back to the row it was handed, arms nothing, and this would measure nothing. Alternating it
+		// makes every one of the twenty emits a real row change, one every 100 ms — faster than the window.
+		for (let i = 0; i < 20; i++) {
+			emit("fleet-coalesce-busy", usageTop!.channel, { ...usageTop!.data, model: i % 2 ? "a" : "b" });
+			vi.advanceTimersByTime(100);
+		}
+		// 2 000 ms of a stream that never pauses: a fixed window pushes 6 times, a re-arming debounce 0. The
+		// assertion is a floor, not an exact count — the exact count is what would break if `COALESCE_MS` or
+		// the emit spacing moved, and "the panel updates" is not about the seventh frame vs the fifth.
+		expect(frames.length).toBeGreaterThanOrEqual(5);
+	});
+
 	it("pushes nothing and arms nothing for an event that changed nothing", () => {
 		vi.useFakeTimers();
 		installFleetBus();
@@ -885,6 +909,28 @@ describe("FleetStore — one push per 250 ms window", () => {
 		// The rows survive the close — `snapshot()` keeps answering (the teardown's last read is owed a
 		// state) — it is the frame that is gone.
 		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
+	});
+
+	// The two timers stay two (see `setAvailability`'s and `schedulePush`'s notes in `src/agent/fleet.ts`), and
+	// the cost of that is pinned rather than left to a comment: availability pushes at once, the window a
+	// changed row armed is left to expire, so a `:ready` that lands mid-window hands the page two frames with
+	// identical content. Deliberate — a page that re-renders early lost nothing, and the state that would
+	// notice is dearer than the frame — but asserted, so folding the two rules together cannot go unnoticed.
+	it("hands the page the same snapshot twice when :ready lands inside an open window", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		const { frames } = tracking("fleet-coalesce-ready");
+		emit("fleet-coalesce-ready", started!.channel, started!.data);
+		vi.advanceTimersByTime(10);
+		emit("fleet-coalesce-ready", "subagents:ready", {});
+		// The availability frame goes ahead of the window, and the rows already folded ride along with it.
+		expect(frames.length).toBe(1);
+		expect(frames[0]!.availability).toBe("available");
+		expect(Object.keys(frames[0]!.agents)).toEqual([SPAWNED]);
+		// And the window still fires, on content identical to the frame the `:ready` forced early.
+		vi.advanceTimersByTime(PUSH_WINDOW - 10);
+		expect(frames.length).toBe(2);
+		expect(frames[1]).toEqual(frames[0]);
 	});
 });
 

@@ -414,6 +414,45 @@ describe("protocol: the subagents push frame", () => {
 		}
 	});
 
+	// Every status the six-arm union can hold, accepted. `interrupted` is the one worth naming: flypi's
+	// `reconstruct` writes it for a persisted entry that settled neither (plan decision 6), and no recorded
+	// fixture feeds it through this schema, so a union that quietly lost an arm would stay green otherwise.
+	// The reject for a status outside the set (`queued`) stays in the test below.
+	it("accepts every status a row can hold", () => {
+		for (const status of ["running", "completed", "error", "stopped", "aborted", "interrupted"]) {
+			expect(checkServerFrame({ ...frame, agents: { [row.id]: { ...row, status } } }).ok, status).toBe(true);
+		}
+	});
+
+	// Every field of the row, one at a time, holding a value of the wrong type. The hand-written rejects below
+	// wrong-type three fields by hand; this walks the other nineteen, and a constraint deleted from one of them
+	// is precisely what coverage cannot flag: `Check` runs inside `node_modules/typebox`, outside
+	// `coverage.include`, so a schema arm nobody exercises shows no uncovered line anywhere.
+	it("refuses a row that puts a value of the wrong type in any one field", () => {
+		// A wrong value per declared type, read off the schema rather than restated per field: a field added to
+		// `FleetRowSchema` is covered here without a new case, and one whose type is not in this table fails
+		// below with its own name on the message rather than going untested.
+		const wrongByType: Record<string, unknown> = { string: 7, number: "7", boolean: "yes", anyOf: "queued" };
+		const skipped: string[] = [];
+		for (const [key, property] of Object.entries(FleetRowSchema.properties) as [string, { anyOf?: unknown; type?: string }][]) {
+			const declared = property.anyOf !== undefined ? "anyOf" : String(property.type);
+			// `usage` is `Type.Optional(Type.Unknown())` — in typebox 1.3.27 that is the empty schema, and no
+			// value fails it. There is no reject to write for that field, so it is named here rather than given
+			// an assertion that would pass whatever it were handed.
+			if (declared === "undefined" || declared === "unknown") {
+				skipped.push(key);
+				continue;
+			}
+			const wrong = wrongByType[declared];
+			expect(wrong, `no wrong-type fixture for ${key}, declared ${declared}`).toBeDefined();
+			const agents = { [full.id]: { ...full, [key]: wrong } };
+			expect(checkServerFrame({ ...frame, agents }).ok, `${key} := ${JSON.stringify(wrong)}`).toBe(false);
+		}
+		// Exactly one field is beyond a wrong type, and the list is what keeps that honest: a field whose
+		// constraint is relaxed to `Type.Unknown()` walks into the skip above, and this row is what says so.
+		expect(skipped).toEqual(["usage"]);
+	});
+
 	it("refuses a frame that does not say the whole fleet of one conversation", () => {
 		for (const bad of [
 			{ type: "subagents", conversationId: "fleet-1", availability: "available" },
@@ -493,13 +532,15 @@ describe("protocol: the subagents push frame", () => {
  * exposure T46.3 wrote down at `tests/server/resources-server.test.ts:442`, where the note names the cheap
  * fix as exactly this pair of rows.
  *
- * Both directions, each caught the way it can be. **The type's keys** are checked by `tsc`, not by
+ * Three reads, each caught the way it can be. **The type's keys** are checked by `tsc`, not by
  * `Object.keys`: the literal below is annotated `Record<keyof FleetRow, true>`, so a field added to the
  * interface and not to the literal — or a field the literal names that the interface dropped — is a compile
  * error. That covers the blind spot T46.3's note calls out ("`tsc`'s excess-property check only refuses keys
  * the fixture sets that the type lacks — it never asks the fixture to set a key the type has"), because
  * `Record` requires every key. **The schema's keys** are a runtime read: `properties` is data no compiler
- * compares to an interface. And **the rows the reducer actually wrote**, off the recorded fixtures, have to
+ * compares to an interface — and `properties` is not the whole of it, since on typebox 1.3.27 an optional
+ * field stays a declared property and only `required` drops it, so **which fields are mandatory** is a third
+ * runtime read, on that array. And **the rows the reducer actually wrote**, off the recorded fixtures, have to
  * validate — the two above can only agree about a shape somebody produces if this says so too.
  */
 describe("protocol: FleetRow and FleetRowSchema are one shape", () => {
@@ -539,6 +580,11 @@ describe("protocol: FleetRow and FleetRowSchema are one shape", () => {
 
 	it("declares exactly the keys FleetRow has, and no more", () => {
 		expect(Object.keys(FleetRowSchema.properties).sort()).toEqual(Object.keys(fleetRowKeys).sort());
+		// Optionality is a second axis the key list cannot see: on typebox 1.3.27 an optional field stays a
+		// declared entry in `properties`, and only `required` drops it. So an edit could drop `Type.Optional`
+		// from a field every fixture row carries (`startedAt`) — mandatory on the wire while `FleetRow` still
+		// calls it optional — and the key comparison above would not move. `required` does.
+		expect([...(FleetRowSchema.required ?? [])].sort()).toEqual(["depth", "description", "id", "status", "type"]);
 		// The snapshot is the two fields the frame carries flat, and the frame is those two plus a `type` and
 		// the conversation it routes to. Read together: the snapshot answer and the push say the same thing.
 		expect(Object.keys(SubagentsSnapshot.properties).sort()).toEqual(["agents", "availability"]);
