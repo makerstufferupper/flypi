@@ -93,13 +93,26 @@ describe("fleetGroups", () => {
 				m1: row({ id: "m1", workflowId: "wf", depth: 1, startedAt: 1000 }),
 				p: row({ id: "p", startedAt: 500 }),
 				m2: row({ id: "m2", workflowId: "wf", depth: 1, startedAt: 2000 }),
+				// Starts after the group's earliest member, so only startedAt order can put it last.
+				p2: row({ id: "p2", startedAt: 4000 }),
 			}),
 		);
 		// The group takes the place of its earliest member, so it interleaves with the agents by startedAt.
-		expect(labels(nodes)).toEqual(["p", "workflow:wf"]);
+		expect(labels(nodes)).toEqual(["p", "workflow:wf", "p2"]);
 		const group = nodes[1] as WorkflowNode;
 		expect(group.rows.map((member) => member.id)).toEqual(["m1", "m2", "m3"]);
 		expect((nodes[0] as AgentNode).children).toEqual([]); // m3 named p, and stayed in the group
+	});
+
+	// Same silent drop the orphan rule prevents, arriving by another route: a row that names itself.
+	it("renders a row whose parentAgentId is its own id at top level", () => {
+		const nodes = fleetGroups(
+			snapshot({
+				self: row({ id: "self", parentAgentId: "self", depth: 2, startedAt: 2000 }),
+				other: row({ id: "other", startedAt: 1000 }),
+			}),
+		);
+		expect(labels(nodes)).toEqual(["other", "self"]);
 	});
 
 	it("adds a member that arrives later to the same workflow node", () => {
@@ -125,6 +138,11 @@ describe("fleetRowText", () => {
 	it("shows status and the elapsed time the row measured", () => {
 		expect(fleetRowText(row({ status: "completed", durationMs: 2500 })).meta).toBe("completed · 2.5s");
 		expect(fleetRowText(row({ status: "completed", startedAt: 1000, completedAt: 3500 })).meta).toBe("completed · 2.5s");
+		// Real completed rows carry all three, and the stamps are when flypi noticed, not how long it ran
+		// (`src/agent/fleet.ts:241` stamps `completedAt … ?? now`): the row's own measurement wins.
+		expect(fleetRowText(row({ status: "completed", durationMs: 600, startedAt: 1000, completedAt: 9000 })).meta).toBe(
+			"completed · 0.6s",
+		);
 	});
 
 	it("prints interrupted, and no elapsed when the row timed neither way", () => {

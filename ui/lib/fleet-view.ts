@@ -46,8 +46,11 @@ export function fleetGroups(snapshot: SubagentsSnapshot | undefined): FleetNode[
 			if (!group) {
 				group = { kind: "workflow", workflowId, rows: [] };
 				workflows.set(workflowId, group);
-				// A group nests under nobody: a member carries `workflowId` and not `parentAgentId`
-				// (protocol.ts:538-540), so the fan-out is top level by construction.
+				// A group nests under nobody. A nested group has not been observed on 0.26.2 — 0 of 4
+				// workflow rows carried `parentAgentId`, and the one `depth 2` row carried no `workflowId`
+				// (`.scratch/live/t46-4-live.md:409-412`). But protocol.ts:539-540 declares the two as
+				// independent `Optional`s, so a nested group is not schema-forbidden — if a row ever
+				// carries both, it renders flat at top level: a wrong indent, no dropped row, no crash.
 				created.push({ node: group, parentKey: undefined });
 			}
 			group.rows.push(row);
@@ -61,7 +64,10 @@ export function fleetGroups(snapshot: SubagentsSnapshot | undefined): FleetNode[
 	const topLevel: FleetNode[] = [];
 	for (const { node, parentKey } of created) {
 		const parent = parentKey === undefined ? undefined : agents.get(parentKey);
-		if (parent) parent.children.push(node);
+		// A row naming itself as its parent would nest inside itself, so it would render nowhere.
+		// shortcut: direct self-parent only; a longer cycle still drops its members — upgrade to a
+		// visited-set walk up the chain if a nested fan-out is ever observed doing it.
+		if (parent && parent !== node) parent.children.push(node);
 		else topLevel.push(node);
 	}
 	return topLevel;
