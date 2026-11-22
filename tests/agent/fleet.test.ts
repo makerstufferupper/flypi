@@ -11,6 +11,9 @@
  * carries none (see `reduceFleet`), and the recorded payloads are from 0.26.0, which carried none on
  * `:started`/`:completed`. Passing it keeps the assertions about time from depending on the clock.
  *
+ * The last section is T46.4.2: the stateful half (`FleetStore`, `openFleet`, `closeFleet`,
+ * `installFleetBus`) driven through the real process router, not a fake one.
+ *
  * Two honest gaps, both written in the fixture's own `note`: its `:completed` carries a `usage` block the
  * harness log clipped away, completed from the shipped payload shape rather than from logged bytes; and
  * the run was 0.26.0, where a nested child reached this bus in `:usage` alone, so the 0.26.2 lifecycle
@@ -18,8 +21,9 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { reduceFleet, type FleetRow } from "../../src/agent/fleet.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { flypiEventBus } from "../../src/agent/bus.ts";
+import { closeFleet, type FleetStore, installFleetBus, openFleet, reduceFleet, type FleetRow } from "../../src/agent/fleet.ts";
 
 interface Recorded {
 	channel: string;
@@ -346,5 +350,272 @@ describe("reduceFleet — what it refuses to do", () => {
 		expect(done[SPAWNED]!.toolUses).toBeUndefined();
 		expect(done[SPAWNED]!.result).toBeUndefined();
 		expect(done[SPAWNED]!.error).toBeUndefined();
+	});
+});
+
+// ---------------------------------------------------------------------------
+// T46.4.2 — the store: one process-wide subscription, routed by conversation
+// ---------------------------------------------------------------------------
+
+/**
+ * The stateful half, driven through the **real** router (`src/agent/bus.ts`), the way
+ * `tests/agent/event-bus.test.ts:82,123,211` drives the bus itself.
+ *
+ * Every emit here goes through a conversation's own `view()`, because `bus.ts:48-52` makes the host handle
+ * deliberately asymmetric: `on(...)` hears what a conversation emits and *never* what the host emitted
+ * **into** one conversation with `emitTo`. A row that drove the store through `emitTo` would therefore
+ * prove only that nothing arrived — so one row below pins that asymmetry for the store, and the rest emit
+ * the way an extension does.
+ *
+ * Delivery is synchronous: `core/event-bus.js` emits on a Node `EventEmitter`, whose `async` wrapper calls
+ * the handler before it first awaits, so a row asserts on the same tick it emitted on. The bus and its
+ * subscriptions are process-wide and never removed, so every row uses conversation ids nothing else uses
+ * and drops its own stores in `afterEach`; `installFleetBus()` being idempotent is what makes calling it
+ * from every row correct rather than cumulative (decision 12).
+ */
+describe("FleetStore — routed by conversation over the real router", () => {
+	/** The ids this row opened, dropped afterwards so no store outlives the conversation it was routed for. */
+	const opened: string[] = [];
+
+	/** Open a store the way `session-registry.ts` will (T46.4.4), and remember to drop it. */
+	function open(conversationId: string, push = (): void => {}): FleetStore {
+		opened.push(conversationId);
+		return openFleet(conversationId, { push, now: () => NOW });
+	}
+
+	/** Emit as an extension does: from inside the conversation, on its own view of the process bus. */
+	function emit(conversationId: string, channel: string, data: unknown): void {
+		flypiEventBus().view(conversationId).emit(channel, data);
+	}
+
+	afterEach(() => {
+		for (const id of opened) closeFleet(id);
+		opened.length = 0;
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("two conversations carry two independent fleets", () => {
+		installFleetBus();
+		let pushesA = 0;
+		let pushesB = 0;
+		const a = open("fleet-independent-a", () => {
+			pushesA += 1;
+		});
+		const b = open("fleet-independent-b", () => {
+			pushesB += 1;
+		});
+		emit("fleet-independent-a", started!.channel, started!.data);
+		expect(Object.keys(a.snapshot().agents)).toEqual([SPAWNED]);
+		expect(b.snapshot().agents).toEqual({});
+		expect(pushesB).toBe(0);
+		// And the other way round: B's depth-2 child does not appear in A's fleet.
+		emit("fleet-independent-b", usageNested!.channel, usageNested!.data);
+		expect(Object.keys(b.snapshot().agents)).toEqual([NESTED]);
+		expect(Object.keys(a.snapshot().agents)).toEqual([SPAWNED]);
+		expect(pushesA).toBe(1);
+		expect(pushesB).toBe(1);
+	});
+
+	it("hears what the conversation emits and not what the host emits into it", () => {
+		installFleetBus();
+		let pushes = 0;
+		const id = "fleet-host-direction";
+		const store = open(id, () => {
+			pushes += 1;
+		});
+		// The host speaking into one conversation (`bus.ts`'s `emitTo`, which skips the `h\0` key on
+		// purpose) is not something that conversation's extensions said, so it is not a fleet event.
+		flypiEventBus().emitTo(id, started!.channel, { ...started!.data, id: "host-emitted-agent" });
+		expect(pushes).toBe(0);
+		expect(Object.keys(store.snapshot().agents)).toEqual([]);
+		emit(id, started!.channel, started!.data);
+		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
+	});
+
+	it("opens unknown, and the snapshot is exactly an availability and the agents", () => {
+		installFleetBus();
+		const store = open("fleet-snapshot");
+		expect(store.snapshot()).toEqual({ availability: "unknown", agents: {} });
+	});
+
+	it("subagents:ready resolves availability to available", () => {
+		installFleetBus();
+		const a = open("fleet-ready-a");
+		const b = open("fleet-ready-b");
+		// The payload is `{}` ($SA/src/index.ts:847): it resolves the question and answers nothing else,
+		// so it must not mint a row either (R1).
+		emit("fleet-ready-a", "subagents:ready", {});
+		expect(a.snapshot().availability).toBe("available");
+		expect(a.snapshot().agents).toEqual({});
+		// The other conversation never heard it: `:ready` is this conversation's extension introducing
+		// itself, not a process-wide fact (decision 7, per-conversation).
+		expect(b.snapshot().availability).toBe("unknown");
+	});
+
+	it("availability resolves to unavailable when nothing answers", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		let pushes = 0;
+		const store = open("fleet-timeout", () => {
+			pushes += 1;
+		});
+		expect(store.snapshot().availability).toBe("unknown");
+		// 5 000 ms, and it is the expiry that answers: a session that excludes pi-subagents is
+		// indistinguishable from pi-subagents not being installed at all ($SA/docs/rpc.md:374-376).
+		vi.advanceTimersByTime(4_999);
+		expect(store.snapshot().availability).toBe("unknown");
+		expect(pushes).toBe(0);
+		vi.advanceTimersByTime(2);
+		expect(store.snapshot().availability).toBe("unavailable");
+		expect(pushes).toBe(1);
+	});
+
+	// The choice, pinned: a `:ready` that arrives **after** the window expired resolves the store to
+	// `available`. The timeout is a stand-in for an answer that has not come yet (decision 7), and the
+	// answer arriving is strictly better evidence than its absence — `rpc.md:374-376` asks for "treat
+	// expiry as 'not available here'" to keep a panel from waiting forever, not to keep it wrong once the
+	// extension introduces itself. A slow extension is not an absent one; the alternative would strand a
+	// live fleet behind a 5 s race that the extension never agreed to win. `:ready` also disarms the
+	// window rather than restarting it, so a resolved state stays resolved.
+	it("a late :ready after the timeout recovers availability to available", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		const store = open("fleet-late-ready");
+		vi.advanceTimersByTime(5_001);
+		expect(store.snapshot().availability).toBe("unavailable");
+		emit("fleet-late-ready", "subagents:ready", {});
+		expect(store.snapshot().availability).toBe("available");
+		vi.advanceTimersByTime(5_000);
+		expect(store.snapshot().availability).toBe("available");
+	});
+
+	it("rearm() puts availability back to unknown and re-arms the timer", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		const store = open("fleet-rearm");
+		emit("fleet-rearm", "subagents:ready", {});
+		expect(store.snapshot().availability).toBe("available");
+		// The reload path re-binds the extension (`session-registry.ts:292-306`), so the question is open
+		// again and a new `:ready` has a fresh window to arrive in (decision 7).
+		store.rearm();
+		expect(store.snapshot().availability).toBe("unknown");
+		vi.advanceTimersByTime(4_999);
+		expect(store.snapshot().availability).toBe("unknown");
+		vi.advanceTimersByTime(2);
+		expect(store.snapshot().availability).toBe("unavailable");
+		// The rows survive a rearm: it reopens the availability question, not the fleet.
+		expect(store.snapshot().agents).toEqual({});
+	});
+
+	it("an emit for a conversation with no store does not throw", () => {
+		installFleetBus();
+		// Decision 13: only registry conversations have a store, and `src/agent/runtime.ts:166` mints
+		// `session:<uuid>` for anything else — a review fork's scope is the live case. `not.toThrow()`
+		// alone would pass on an implementation that threw, because pi's bus wrapper catches and logs a
+		// handler error (`core/event-bus.js`), so the silence is the assertion.
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+		expect(() => emit("session:nobody-home", started!.channel, started!.data)).not.toThrow();
+		expect(() => emit("session:nobody-home", "subagents:ready", {})).not.toThrow();
+		expect(errors).not.toHaveBeenCalled();
+	});
+
+	it("installFleetBus() twice subscribes once", () => {
+		// Decision 12: nine subscriptions for the process, not nine per conversation — one listener per
+		// conversation on a shared channel name is the `MaxListenersExceededWarning` `bus.ts:70-77`
+		// documents and refuses to silence.
+		installFleetBus();
+		installFleetBus();
+		let pushes = 0;
+		const store = open("fleet-double-install", () => {
+			pushes += 1;
+		});
+		emit("fleet-double-install", started!.channel, started!.data);
+		expect(pushes).toBe(1);
+		emit("fleet-double-install", usageTop!.channel, usageTop!.data);
+		expect(pushes).toBe(2);
+		expect(store.snapshot().agents[SPAWNED]!.model).toBe(usageTop!.data.model);
+		// A second set of subscriptions hides behind both rows above, which is worth saying out loud: two
+		// listeners for one emit both call `apply`, and `reduceFleet` hands back the object it was given the
+		// second time, so a double install still pushes exactly once. What a duplicate cannot hide behind is
+		// a clock that moves between the two calls — `:steered` stamps `steeredAt` with the store's own clock
+		// because neither payload shape carries a time (`$SA/src/index.ts:619,3114`) — so one steer reaching
+		// one store twice, twice apart, is one push for one subscription and two pushes for two.
+		let tick = 0;
+		let steers = 0;
+		const id = "fleet-double-install-steer";
+		opened.push(id);
+		const ticking = openFleet(id, {
+			push: () => {
+				steers += 1;
+			},
+			now: () => ++tick,
+		});
+		emit(id, started!.channel, started!.data);
+		expect(steers).toBe(1);
+		emit(id, "subagents:steered", { id: SPAWNED, message: "once" });
+		expect(steers).toBe(2);
+		expect(ticking.snapshot().agents[SPAWNED]!.steeredAt).toBe(2);
+	});
+
+	it("the store pushes on a change and not on a no-op", () => {
+		installFleetBus();
+		let pushes = 0;
+		const id = "fleet-push";
+		const store = open(id, () => {
+			pushes += 1;
+		});
+		const emitRow = (event: Recorded): void => {
+			emit(id, event.channel, event.data);
+		};
+		emitRow(started!);
+		expect(pushes).toBe(1);
+		// The same event again: `reduceFleet` hands back the identical object, and that identity is what
+		// lets the store skip a push instead of comparing snapshots (decision 1, T46.4.5's coalescer).
+		emitRow(started!);
+		expect(pushes).toBe(1);
+		emitRow(created!);
+		expect(pushes).toBe(2);
+		emitRow(created!);
+		expect(pushes).toBe(2);
+		// `:disposed` and `:compacted` say nothing about this fleet (decision 4), so they push nothing.
+		emit("fleet-push", "subagents:disposed", {});
+		emit(id, "subagents:compacted", started!.data);
+		expect(pushes).toBe(2);
+		// Availability is part of the snapshot, so resolving it is a change a reader is owed — once.
+		emit(id, "subagents:ready", {});
+		expect(pushes).toBe(3);
+		emit(id, "subagents:ready", {});
+		expect(pushes).toBe(3);
+		expect(store.snapshot().availability).toBe("available");
+	});
+
+	it("the store passes its own clock to the reducer, not the module default", () => {
+		installFleetBus();
+		const id = "fleet-clock";
+		opened.push(id);
+		const store = openFleet(id, { push: () => {}, now: () => 1_000 });
+		// A row first seen in `:usage` has no timestamp but the store's (`$SA/src/index.ts:603-617` carries
+		// none), and the reducer's `now = Date.now()` default would stamp this with wall-clock ms — two
+		// events in one tick differing by milliseconds, which T46.4.5's coalescer reads as a change.
+		emit(id, usageNested!.channel, usageNested!.data);
+		expect(store.snapshot().agents[NESTED]!.startedAt).toBe(1_000);
+	});
+
+	it("closeFleet drops the store and its conversation stops routing", () => {
+		installFleetBus();
+		let pushes = 0;
+		const id = "fleet-close";
+		// No `now` here: the default clock is the path the registry takes, and nothing below reads a time.
+		opened.push(id);
+		const store = openFleet(id, { push: () => {
+			pushes += 1;
+		} });
+		emit(id, started!.channel, started!.data);
+		expect(pushes).toBe(1);
+		closeFleet(id);
+		emit(id, usageTop!.channel, usageTop!.data);
+		expect(pushes).toBe(1);
+		expect(store.snapshot().agents[SPAWNED]!.model).toBeUndefined();
 	});
 });

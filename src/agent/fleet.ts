@@ -2,13 +2,16 @@
  * T46.4 — the fleet: what this conversation's subagents are, were, and are doing
  * (`.scratch/plans/t46-subagents-plan.md` §T46.4, `.scratch/plans/t46-4-plan.md`).
  *
- * This file is the reducer alone: rows in, rows out. No subscription, no timer, no availability and
- * nothing written to disk — decision 4, because `subagents:disposed` names no agent (its payload is
- * `{}`, `$SA/src/index.ts:1152`) and the source a reload reconstructs from is the extension's own
- * session entries, so a snapshot flushed there would be one nobody reads.
+ * This file is the fleet: a pure reducer and the store that keeps one per conversation. `reduceFleet`
+ * below is rows in, rows out; `FleetStore` (`openFleet`, `closeFleet`, `installFleetBus`) owns the
+ * subscription, the availability timer and the push. Neither writes anything to disk — decision 4,
+ * because `subagents:disposed` names no agent (its payload is `{}`, `$SA/src/index.ts:1152`) and the
+ * source a reload reconstructs from is the extension's own session entries, so a snapshot flushed on
+ * teardown would be one nobody reads.
  *
  * `$SA` = `~/.pi/agent/npm/node_modules/@tintinweb/pi-subagents`, read here at 0.26.2.
  */
+import { flypiEventBus } from "./bus.ts";
 
 /**
  * What a row says an agent is doing. The four terminal names are the split at
@@ -70,6 +73,9 @@ const USAGE = "subagents:usage";
 const COMPLETED = "subagents:completed";
 const FAILED = "subagents:failed";
 const STEERED = "subagents:steered";
+const COMPACTED = "subagents:compacted";
+const DISPOSED = "subagents:disposed";
+const READY = "subagents:ready";
 
 /** The statuses a completion payload may name (`$SA/src/types.ts:204` minus the live ones). */
 const FINAL_STATUSES: readonly FleetStatus[] = ["completed", "error", "stopped", "aborted"];
@@ -227,4 +233,179 @@ export function reduceFleet(rows: Readonly<Record<string, FleetRow>>, channel: s
 
 	if (Object.keys(patch).length === 0) return rows;
 	return { ...rows, [id]: { ...row, ...patch } };
+}
+
+/** Whether pi-subagents answers on this conversation at all (decision 7, `$SA/docs/rpc.md:374-376`). */
+export type FleetAvailability = "unknown" | "available" | "unavailable";
+
+/**
+ * What one conversation's fleet reads as: the `subagents` snapshot the resource returns and the push
+ * frame carries (decision 11). A plain TS type on purpose — the typebox schema belongs to
+ * `src/server/protocol.ts`, a 100 % choke point (`vitest.config.ts:46`) that T46.4.4 opens.
+ */
+export interface SubagentsSnapshot {
+	availability: FleetAvailability;
+	agents: Record<string, FleetRow>;
+}
+
+export interface FleetStoreOptions {
+	/**
+	 * Called after anything a snapshot would show changed — a row or the availability. It takes nothing:
+	 * the reader re-reads `snapshot()`, which is the value the frame will carry, so a snapshot handed over
+	 * here would be a second copy of something the caller can already take (and T46.4.5's coalescer and
+	 * T46.4.6's redaction both hang off that one reader).
+	 */
+	push(): void;
+	/**
+	 * The clock rows are stamped with, passed to `reduceFleet` rather than left to its `now = Date.now()`
+	 * default: that default is read per call, so two events landing in one tick would stamp milliseconds
+	 * apart and the reducer would report a change that is only the clock moving — the exact false change
+	 * T46.4.5's coalescer has to skip.
+	 */
+	now?: () => number;
+}
+
+/** One conversation's fleet, and the only thing that decides whether an emit is anybody's. */
+export interface FleetStore {
+	/**
+	 * The current availability and rows. `agents` is the object the store holds, not a copy:
+	 * `reduceFleet` replaces it wholesale on a change, so a reader never sees half an event and this
+	 * stays cheap enough to call per push.
+	 */
+	snapshot(): SubagentsSnapshot;
+	/** Fold one `subagents:*` emit in. The process-wide router routes here; nothing else needs to. */
+	apply(channel: string, data: unknown): void;
+	/** Reopen the availability question — `unknown` with a fresh window, the fleet itself untouched. */
+	rearm(): void;
+	/** Stop the availability timer. `closeFleet` calls it, and after that the store is nobody's route. */
+	close(): void;
+}
+
+/**
+ * How long to wait for `subagents:ready` before calling this conversation one the extension does not
+ * answer (`$SA/docs/rpc.md:374-376`: "a session that excludes pi-subagents is indistinguishable from
+ * pi-subagents not being installed … give discovery a timeout and treat expiry as 'not available here'").
+ * Decision 7; the arrival-or-timeout shape is `src/agent/mcp-status.ts`'s `withTimeout`.
+ */
+const AVAILABILITY_TIMEOUT_MS = 5_000;
+
+function createFleetStore(options: FleetStoreOptions): FleetStore {
+	const clock = options.now ?? Date.now;
+	let rows: Record<string, FleetRow> = {};
+	let availability: FleetAvailability = "unknown";
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	/**
+	 * Set availability, and keep the discovery window armed exactly while it is `unknown`. Arming lives in
+	 * the setter rather than beside each call because the two must not be able to disagree: a resolved
+	 * availability that left a timer behind would answer `unavailable` over the top of a `:ready` that had
+	 * already arrived, and an `unknown` with no timer is a panel waiting forever.
+	 */
+	const setAvailability = (next: FleetAvailability) => {
+		if (timer !== undefined) clearTimeout(timer);
+		timer = undefined;
+		const changed = next !== availability;
+		availability = next;
+		if (next === "unknown") {
+			timer = setTimeout(() => {
+				timer = undefined;
+				setAvailability("unavailable");
+			}, AVAILABILITY_TIMEOUT_MS);
+			timer.unref();
+		}
+		if (changed) options.push();
+	};
+	// Arms the first window. Nothing has changed, so nothing pushes: whoever opened this store has the
+	// snapshot and no listener is attached to it yet.
+	setAvailability("unknown");
+	return {
+		snapshot: () => ({ availability, agents: rows }),
+		apply(channel, data) {
+			if (channel === READY) {
+				// The payload is `{}` (`$SA/src/index.ts:847`) and it answers one question, whenever it
+				// answers it: a `:ready` that arrives after the window expired recovers the store to
+				// `available`. The timeout stands in for an answer that has not come yet, and the answer
+				// arriving is better evidence than its absence was — a slow extension is not an absent
+				// one, and leaving it `unavailable` would strand a live fleet behind a 5 s race the
+				// extension never agreed to run.
+				setAvailability("available");
+				return;
+			}
+			const next = reduceFleet(rows, channel, data, clock());
+			// The identity decision 1 wrote into the reducer is the whole no-op test: it kept the object
+			// it was given, so there is nothing here a reader has not already been shown. `:disposed`,
+			// `:compacted` and every unknown channel land here too — the reducer says so by returning.
+			if (next === rows) return;
+			rows = next;
+			options.push();
+		},
+		// `session-registry.ts`'s reload re-binds the extensions, which re-emits `session_start` and so
+		// re-arrives at `:ready` (decision 7). Until then the honest answer is `unknown` again, and a
+		// reload of a conversation that already had rows keeps them.
+		rearm: () => setAvailability("unknown"),
+		close() {
+			if (timer !== undefined) clearTimeout(timer);
+			timer = undefined;
+		},
+	};
+}
+
+/**
+ * The stores, keyed by conversation id. Only registry conversations get one (decision 13): that is where
+ * a flypi conversation id comes from, and the ids are the routing table for the process-wide listener.
+ */
+const stores = new Map<string, FleetStore>();
+
+/** The nine channels the fleet is built from — decision 12's list, subscribed once for the process. */
+const FLEET_CHANNELS: readonly string[] = [CREATED, STARTED, USAGE, COMPLETED, FAILED, STEERED, COMPACTED, DISPOSED, READY];
+
+let fleetBusInstalled = false;
+
+/**
+ * Route the process bus into the stores: nine host subscriptions, once for the process, however many
+ * conversations ask for them. Idempotent because every conversation's setup calls it, and a second set of
+ * subscriptions would mean every emit landing N times in the one store it belongs to.
+ *
+ * Not one subscription per conversation, which is the shape that looks like the per-conversation `view`
+ * this sits on: every host listener is added to one shared `h\0<channel>` key (`src/agent/bus.ts:93,116`),
+ * so a store-per-conversation would put one listener per conversation on each of the nine names and print
+ * `MaxListenersExceededWarning` past ~10 conversations — the residual `bus.ts:76-81` documents and
+ * deliberately refuses to silence with `setMaxListeners`. The listener is process-wide; the conversation is
+ * the handler's second argument (`bus.ts:17`), which is the attribution the routing is built on.
+ *
+ * An id with no store is dropped silently, never thrown (decision 13): `src/agent/runtime.ts:166` mints
+ * `session:<uuid>` for a session nobody gave a conversation id to — a review fork is the live case — and a
+ * fork's agents are not somebody else's fleet. Throwing would be worse than useless: pi's bus wrapper
+ * catches a handler error and logs it (`core/event-bus.js`), so the only thing a throw would produce is an
+ * error line on an emit that was behaving normally.
+ *
+ * Nothing unsubscribes, and that is the design: these nine outlive every conversation and route to
+ * whichever stores exist when an emit arrives.
+ */
+export function installFleetBus(): void {
+	if (fleetBusInstalled) return;
+	fleetBusInstalled = true;
+	const bus = flypiEventBus();
+	for (const channel of FLEET_CHANNELS) {
+		bus.on(channel, (data, conversationId) => {
+			stores.get(conversationId)?.apply(channel, data);
+		});
+	}
+}
+
+/**
+ * The store for this conversation, created on first use — one per conversation, so opening it again
+ * returns the one the router already routes to instead of a second row set whose timer nobody can reach.
+ */
+export function openFleet(conversationId: string, options: FleetStoreOptions): FleetStore {
+	const existing = stores.get(conversationId);
+	if (existing) return existing;
+	const store = createFleetStore(options);
+	stores.set(conversationId, store);
+	return store;
+}
+
+/** Drop the store (the conversation's teardown reaches this, T46.4.4); an emit for the id routes nowhere. */
+export function closeFleet(conversationId: string): void {
+	stores.get(conversationId)?.close();
+	stores.delete(conversationId);
 }
