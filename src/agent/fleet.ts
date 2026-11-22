@@ -270,14 +270,19 @@ export interface FleetStore {
 	/**
 	 * The current availability and rows. `agents` is the object the store holds, not a copy:
 	 * `reduceFleet` replaces it wholesale on a change, so a reader never sees half an event and this
-	 * stays cheap enough to call per push.
+	 * stays cheap enough to call per push. **Read-only for the caller**: it is the store's own record, and
+	 * `reduceFleet` is copy-on-write, so a mutation here rewrites the store's state rather than a copy.
 	 */
 	snapshot(): SubagentsSnapshot;
 	/** Fold one `subagents:*` emit in. The process-wide router routes here; nothing else needs to. */
 	apply(channel: string, data: unknown): void;
 	/** Reopen the availability question — `unknown` with a fresh window, the fleet itself untouched. */
 	rearm(): void;
-	/** Stop the availability timer. `closeFleet` calls it, and after that the store is nobody's route. */
+	/**
+	 * Stop the availability timer. `closeFleet` calls it, and after that the store is nobody's route: a
+	 * handle still held in a caller's closure pushes into a conversation that no longer exists, so `apply`
+	 * and `rearm` do nothing once closed. `snapshot` keeps answering, with the state close left behind.
+	 */
 	close(): void;
 }
 
@@ -294,6 +299,13 @@ function createFleetStore(options: FleetStoreOptions): FleetStore {
 	let rows: Record<string, FleetRow> = {};
 	let availability: FleetAvailability = "unknown";
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	/**
+	 * Whether `close()` has run. The caller that closed the store can still hold this object — the
+	 * conversation's dispose latch reaches `closeFleet` beside the reload path's `rearm()` — and a store
+	 * that is nobody's route must not arm a window that fires into a dead conversation, nor fold events
+	 * into rows no reader will ask for again.
+	 */
+	let closed = false;
 	/**
 	 * Set availability, and keep the discovery window armed exactly while it is `unknown`. Arming lives in
 	 * the setter rather than beside each call because the two must not be able to disagree: a resolved
@@ -320,6 +332,7 @@ function createFleetStore(options: FleetStoreOptions): FleetStore {
 	return {
 		snapshot: () => ({ availability, agents: rows }),
 		apply(channel, data) {
+			if (closed) return;
 			if (channel === READY) {
 				// The payload is `{}` (`$SA/src/index.ts:847`) and it answers one question, whenever it
 				// answers it: a `:ready` that arrives after the window expired recovers the store to
@@ -341,8 +354,12 @@ function createFleetStore(options: FleetStoreOptions): FleetStore {
 		// `session-registry.ts`'s reload re-binds the extensions, which re-emits `session_start` and so
 		// re-arrives at `:ready` (decision 7). Until then the honest answer is `unknown` again, and a
 		// reload of a conversation that already had rows keeps them.
-		rearm: () => setAvailability("unknown"),
+		rearm() {
+			if (closed) return;
+			setAvailability("unknown");
+		},
 		close() {
+			closed = true;
 			if (timer !== undefined) clearTimeout(timer);
 			timer = undefined;
 		},

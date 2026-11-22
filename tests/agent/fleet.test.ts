@@ -618,4 +618,78 @@ describe("FleetStore — routed by conversation over the real router", () => {
 		expect(pushes).toBe(1);
 		expect(store.snapshot().agents[SPAWNED]!.model).toBeUndefined();
 	});
+
+	// What `close()` owes the caller that still holds the handle. `closeFleet` removes the route, but the
+	// store object lives on in whatever closed it — and the next sub-task reaches `closeFleet` from the
+	// conversation's dispose latch, beside the `rearm()` that a reload calls. A store that is nobody's
+	// route must not arm a window that fires five seconds later and pushes into a conversation whose
+	// listener set is gone, and it must not fold new events into rows no reader will ever ask for.
+	it("close() disarms the availability window, so nothing expires and nothing pushes", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		let pushes = 0;
+		const id = "fleet-close-timer";
+		const store = open(id, () => {
+			pushes += 1;
+		});
+		expect(vi.getTimerCount()).toBe(1);
+		closeFleet(id);
+		// The timer goes with the route. `getTimerCount()` is the direct claim: no window is left armed.
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(5_001);
+		expect(store.snapshot().availability).toBe("unknown");
+		expect(pushes).toBe(0);
+	});
+
+	it("rearm() after close() does not re-arm the discovery window", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		let pushes = 0;
+		const id = "fleet-close-rearm";
+		const store = open(id, () => {
+			pushes += 1;
+		});
+		emit(id, "subagents:ready", {});
+		expect(store.snapshot().availability).toBe("available");
+		closeFleet(id);
+		store.rearm();
+		// Availability stays where close left it, and no fresh window opens for it to be wrong in.
+		expect(store.snapshot().availability).toBe("available");
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(5_001);
+		expect(store.snapshot().availability).toBe("available");
+		expect(pushes).toBe(1);
+	});
+
+	it("apply() after close() folds nothing in", () => {
+		installFleetBus();
+		let pushes = 0;
+		const id = "fleet-close-apply";
+		const store = open(id, () => {
+			pushes += 1;
+		});
+		emit(id, started!.channel, started!.data);
+		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
+		expect(pushes).toBe(1);
+		closeFleet(id);
+		// Straight at the handle rather than through the bus: the router stopped routing that id at close,
+		// so an emit would prove only that. This is the emit that reaches a store still held in a closure.
+		store.apply(usageTop!.channel, usageTop!.data);
+		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
+		expect(store.snapshot().agents[SPAWNED]!.model).toBeUndefined();
+		expect(pushes).toBe(1);
+	});
+
+	it("snapshot() after close() still answers, with the state close left behind", () => {
+		installFleetBus();
+		const id = "fleet-close-snapshot";
+		const store = open(id);
+		emit(id, started!.channel, started!.data);
+		closeFleet(id);
+		// Closing stops the routing and the timer, not the reading: a page that takes one last snapshot
+		// during teardown gets the last known state instead of an exception.
+		expect(() => store.snapshot()).not.toThrow();
+		expect(store.snapshot().availability).toBe("unknown");
+		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
+	});
 });
