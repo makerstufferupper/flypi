@@ -736,6 +736,31 @@ describe("FleetStore — routed by conversation over the real router", () => {
 		expect(pushes).toBe(1);
 	});
 
+	// The third way anything reaches a closed store, and the one `src/server/session-registry.ts` uses while it
+	// builds a conversation: `seed` folds the session's persisted `subagents:record` entries in. A teardown that
+	// lands between the store opening and the seed has to be able to refuse it, or a store nobody routes to keeps
+	// gathering rows nobody will ever read.
+	it("seed() after close() adds no rows", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		let pushes = 0;
+		const id = "fleet-close-seed";
+		const store = open(id, () => {
+			pushes += 1;
+		});
+		store.seed([entries.completedAgent]);
+		// Open, it does add them — otherwise "adds none below" would pass for a `seed` that did nothing at all.
+		expect(Object.keys(store.snapshot().agents)).toEqual(["0b20fe8c-f8ad-45d"]);
+		// And seeding never pushes, open or closed: the caller is a conversation being bound, where no page can
+		// be attached yet, and the rows are there for whoever asks for a snapshot next.
+		vi.advanceTimersByTime(PUSH_WINDOW);
+		expect(pushes).toBe(0);
+		closeFleet(id);
+		store.seed([entries.error]);
+		expect(Object.keys(store.snapshot().agents)).toEqual(["0b20fe8c-f8ad-45d"]);
+		expect(pushes).toBe(0);
+	});
+
 	it("snapshot() after close() still answers, with the state close left behind", () => {
 		installFleetBus();
 		const id = "fleet-close-snapshot";

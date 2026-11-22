@@ -475,6 +475,24 @@ export const ImportSubagentAgentsCommand = Type.Object({
 });
 
 /**
+ * What this conversation's subagents are, were and are doing — the read half of the fleet (§T46.4).
+ *
+ * The **first resource scoped to a conversation** rather than to the process, which is why it carries
+ * `conversationId` like `prompt`/`resume`/`renameSession` do and not like `scheduler`, whose own comment says
+ * its queue "belongs to the daemon, not to a conversation" (`src/server/resources-server.ts`). One daemon holds
+ * many conversations and each spawned its own agents; a command that named none could only answer about the
+ * wrong one, and nothing on the wire would say so.
+ *
+ * Asked once when the panel opens and kept current by the push frame (`SubagentsFrame` below) rather than
+ * polled; a process with no conversations to read answers with a refusal rather than an empty fleet.
+ */
+export const SubagentsCommand = Type.Object({
+	type: Type.Literal("subagents"),
+	conversationId: Id,
+	requestId: Type.Optional(RequestId),
+});
+
+/**
  * What a row says an agent is doing. The four terminal names are the split the extension emits
  * (`completed`/`error`/`stopped`/`aborted`); `running` is a live one, and `interrupted` is flypi's own word
  * for a row reconstructed from a persisted entry that carries neither a terminal status nor a completion time
@@ -556,8 +574,8 @@ const FleetAgents = Type.Record(Type.String(), FleetRowSchema);
 /**
  * One conversation's fleet: whether the extension answers here, and every agent its events named. It is what
  * the push frame spells out flat and what a snapshot answer carries whole under its own `subagents` field
- * (`SubagentsFrame` below; the `subagents` resource is T46.4.5). `src/agent/fleet.ts`'s `SubagentsSnapshot`
- * is the same shape declared a second time, for the same reason as `FleetRowSchema`.
+ * (`SubagentsFrame` below, `SubagentsCommand` above). `src/agent/fleet.ts`'s `SubagentsSnapshot` is the same
+ * shape declared a second time, for the same reason as `FleetRowSchema`.
  */
 export const SubagentsSnapshot = Type.Object({
 	availability: FleetAvailability,
@@ -823,6 +841,7 @@ export const ClientCommandSchema = Type.Union([
 	SavePackagesCommand,
 	SubagentAgentsCommand,
 	ImportSubagentAgentsCommand,
+	SubagentsCommand,
 	PiVersionsCommand,
 	PiCheckCommand,
 	UsePiCommand,
@@ -1114,6 +1133,7 @@ export const ResultFrame = Type.Object({
 	config: Type.Optional(ConfigSnapshot),
 	packages: Type.Optional(PackagesSnapshot),
 	subagentAgents: Type.Optional(SubagentAgentsSnapshot),
+	subagents: Type.Optional(SubagentsSnapshot),
 	pi: Type.Optional(PiVersions),
 	scheduler: Type.Optional(SchedulerSnapshot),
 	secrets: Type.Optional(SecretsSnapshot),

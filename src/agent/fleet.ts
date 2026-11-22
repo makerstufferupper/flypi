@@ -458,6 +458,17 @@ export interface FleetStore {
 	snapshot(): SubagentsSnapshot;
 	/** Fold one `subagents:*` emit in. The process-wide router routes here; nothing else needs to. */
 	apply(channel: string, data: unknown): void;
+	/**
+	 * Seed the rows from the conversation's own persisted `subagents:record` entries (`reconstruct`), for a
+	 * store opened on a conversation that already has a history: no `:started` re-arrives for an agent that
+	 * finished in an earlier process, so without this a reopen shows an empty fleet.
+	 *
+	 * It never displaces a row the bus already minted — that is `reconstruct`'s precedence, not this method's
+	 * decision — and it pushes nothing: the caller is `src/server/session-registry.ts` building a conversation,
+	 * where no page can be attached to a conversation that does not exist yet, and the rows are readable off
+	 * `snapshot()` the moment this returns.
+	 */
+	seed(entries: readonly FleetSessionEntry[]): void;
 	/** Reopen the availability question — `unknown` with a fresh window, the fleet itself untouched. */
 	rearm(): void;
 	/**
@@ -571,6 +582,15 @@ function createFleetStore(options: FleetStoreOptions): FleetStore {
 			if (next === rows) return;
 			rows = next;
 			schedulePush();
+		},
+		seed(entries) {
+			if (closed) return;
+			// The same identity discipline as `apply`, for the same reason: a session with no recorded agent —
+			// every conversation created in this process — hands back the rows it was given, and a seeding that
+			// changed nothing has no business waking a reader.
+			const next = reconstruct(rows, entries);
+			if (next === rows) return;
+			rows = next;
 		},
 		// `session-registry.ts`'s reload re-binds the extensions, which re-emits `session_start` and so
 		// re-arrives at `:ready` (decision 7). Until then the honest answer is `unknown` again, and a

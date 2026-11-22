@@ -10,13 +10,17 @@ import { parseClientCommand, ResultFrame } from "../../src/server/protocol.ts";
 import { COMMAND_TO_RESOURCE, RESOURCES, type ResourceName } from "../../src/shared/resources.ts";
 
 /**
- * The write commands whose schema demands more than `{ type, requestId }`: `saveConfig` and
- * `savePackages` make every edit list optional, but these three carry a required array or version.
+ * The commands whose schema demands more than `{ type, requestId }`: `saveConfig` and `savePackages` make
+ * every edit list optional, but `usePi` and the two `save…` commands carry a required array or version, and
+ * `subagents` is the first **read** in here — the first resource read per conversation, so its command names a
+ * conversation the way `usePi` names a version. The reject for leaving that out is in
+ * `tests/server/protocol.test.ts`, beside the rest of that command's rows.
  */
-const writeExtras: Partial<Record<string, object>> = {
+const commandExtras: Partial<Record<string, object>> = {
 	usePi: { version: "1.4.0" },
 	saveSecrets: { secrets: [] },
 	saveMemory: { memories: [] },
+	subagents: { conversationId: "c1" },
 };
 
 describe("the resource table cannot drift from the protocol", () => {
@@ -25,7 +29,7 @@ describe("the resource table cannot drift from the protocol", () => {
 			const r = RESOURCES[name];
 			for (const type of [r.read, r.write]) {
 				if (type === undefined) continue;
-				const frame = { type, requestId: "r1", ...writeExtras[type] };
+				const frame = { type, requestId: "r1", ...commandExtras[type] };
 				const parsed = parseClientCommand(JSON.stringify(frame));
 				expect(parsed.ok, JSON.stringify(frame)).toBe(true);
 				expect(COMMAND_TO_RESOURCE.get(type), type).toBe(name);

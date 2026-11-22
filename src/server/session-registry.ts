@@ -14,20 +14,27 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SessionManager, type AgentSessionEvent, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { flypiPaths, type FlypiPaths } from "../agent/paths.ts";
+import { closeFleet, type FleetStore, installFleetBus, openFleet } from "../agent/fleet.ts";
 import { createFlypiSession, type FlypiModel, type FlypiSession, type FlypiThinkingLevel } from "../agent/runtime.ts";
 import { createTurnDriver, turnInput, type TurnDriver } from "../agent/turn.ts";
 import type { SecretStore } from "../secrets/vault.ts";
 import type { FlypiAttachment } from "../shared/attachments.ts";
 import { EventLog } from "./event-log.ts";
 import { createExtensionUiBridge } from "./extension-ui.ts";
-import type { CommandRow, DebugInfo, ExtensionUiFrame, SessionSummary } from "./protocol.ts";
+import type { CommandRow, DebugInfo, ExtensionUiFrame, SessionSummary, SubagentsFrame, SubagentsSnapshot } from "./protocol.ts";
 import type { FlypiMessage } from "../shared/transcript.ts";
 
 /** `at` is when this process saw the event (src/server/event-log.ts); a listener that does not need the
  *  clock for its own accounting can ignore it. */
 export type EventListener = (seq: number, event: AgentSessionEvent, at: number) => void;
-/** What an extension said to the user (`src/server/extension-ui.ts`) — a second channel, not a pi event. */
-export type ExtensionUiListener = (frame: ExtensionUiFrame) => void;
+/**
+ * What the server pushes at a socket from outside the event log: a frame with no `seq` to dedupe it against
+ * and no log to replay it from. Two kinds today — what an extension said to the user
+ * (`src/server/extension-ui.ts`) and this conversation's subagent fleet (`src/agent/fleet.ts`). A page that
+ * was not attached misses one and recovers by re-reading what it describes: the dialog is gone, the fleet is
+ * whatever `fleetSnapshot` says it is now.
+ */
+export type ExtensionUiListener = (frame: ExtensionUiFrame | SubagentsFrame) => void;
 /** Supplies the session for a conversation: production uses `createFlypiSession`, tests use the stub model. */
 export type CreateSession = (options: {
 	sessionManager: SessionManager;
@@ -67,8 +74,15 @@ export interface Conversation {
 	 * else — one per conversation, for the whole life of the session it answers.
 	 */
 	extensionUi: ReturnType<typeof createExtensionUiBridge>;
-	/** Sockets watching this conversation's extension output. Detached with the socket, like event listeners. */
+	/** Sockets watching this conversation's unseq'd pushes — extension output and its fleet frames. Detached with the socket, like event listeners. */
 	uiListeners: Set<ExtensionUiListener>;
+	/**
+	 * The conversation's subagent fleet (`src/agent/fleet.ts`): its `subagents:*` events, reduced to the rows
+	 * the `subagents` resource reads and the push frame carries. One per conversation for the life of the
+	 * session, and **opened before the session exists** — the `session_start` that announces the extension is
+	 * fired by creating it, and an announcement nobody is listening for is answered `unavailable`.
+	 */
+	fleet: FleetStore;
 	/** The turn this conversation is driving, and the one subscription behind it. Bound in `bind()`. */
 	turn: TurnDriver;
 	lastSettledAt: number;
@@ -292,6 +306,13 @@ export class SessionRegistry {
 	async reloadExtensions(): Promise<void> {
 		for (const conversation of this.conversations.values()) {
 			if (!conversation.turn.idle) continue;
+			// Re-ask the availability question **before** the rebind, not after: `bindExtensions` re-emits
+			// `session_start`, which is what re-arrives at `subagents:ready` (`$SA/src/index.ts:847`), and a store
+			// that reopened its window afterwards would sit at `unknown` outlived by an answer that had already
+			// come — then say `unavailable` about a conversation that reloaded fine. A conversation whose reload
+			// throws gets the same treatment as one that did not: the extensions it has are being replaced either
+			// way, and `unknown` is the honest answer while that is in the air.
+			conversation.fleet.rearm();
 			try {
 				await conversation.session.reload();
 				await conversation.session.bindExtensions({});
@@ -353,7 +374,12 @@ export class SessionRegistry {
 		return () => conversation.listeners.delete(listener);
 	}
 
-	/** The same for what extensions say to the user. Detached with the socket, like the event listener. */
+	/**
+	 * The unseq'd push channel for one socket: extension output and fleet frames. Neither is a pi event, so
+	 * neither has a `seq` to dedupe it against and neither comes back on a `resume` — a page that was not
+	 * attached for one missed it and re-reads the snapshot instead (`src/server/index.ts:239-240`). Detached
+	 * with the socket, like the event listener.
+	 */
 	attachUi(conversationId: string, listener: ExtensionUiListener): () => void {
 		const conversation = this.get(conversationId);
 		conversation.uiListeners.add(listener);
@@ -366,6 +392,17 @@ export class SessionRegistry {
 	 */
 	replyExtension(conversationId: string, dialogId: string, value: string | null): boolean {
 		return this.get(conversationId).extensionUi.reply(dialogId, value);
+	}
+
+	/**
+	 * The `subagents` snapshot of one conversation — the read behind the ninth resource
+	 * (`src/server/resources-server.ts`). The fleet is the one snapshot that belongs to a conversation rather
+	 * than to the process, so there is no meaningful "the fleet" to answer with when no conversation was named:
+	 * guessing one would be exactly the bug this resource exists not to have.
+	 */
+	fleetSnapshot(conversationId?: string): SubagentsSnapshot {
+		if (!conversationId) throw new Error("the subagents snapshot needs a conversation id");
+		return this.get(conversationId).fleet.snapshot();
 	}
 
 	/**
@@ -397,6 +434,25 @@ export class SessionRegistry {
 		const extensionUi = createExtensionUiBridge((frame) => {
 			for (const listener of uiListeners) listener({ type: "extensionUi", conversationId: id, ...frame });
 		});
+		// The fleet opens **before the session is created**. Creating the session is what fires `session_start`,
+		// which is what makes `@tintinweb/pi-subagents` announce itself with `subagents:ready`
+		// (`$SA/src/index.ts:847`): a store that was not in the routing table yet drops the only announcement
+		// this conversation ever makes, and answers `unavailable` for a conversation that has the extension —
+		// wrongly, and for the rest of the conversation's life. Synchronous, so the invariant below stands.
+		// shortcut: a `createSession` that throws leaves this store behind (as it leaves `bus.ts:94`'s view
+		// entry) — the availability timer is unref'd and expires itself, the map entry does not. Upgrade: drop
+		// it where the failed create is handled, which is not here, because nothing here catches it.
+		installFleetBus();
+		const fleet = openFleet(id, {
+			// The unseq'd push channel, the same set `extensionUi` above pushes into: `src/server/index.ts:241`
+			// attaches a socket's `send` to it, and a page that was not attached recovers by re-reading the
+			// snapshot. Reads `fleet` rather than being handed it, because the store's own `snapshot()` is the
+			// value the frame carries — safe only because opening a store never pushes (nothing has changed yet).
+			push: () => {
+				const { availability, agents } = fleet.snapshot();
+				for (const listener of uiListeners) listener({ type: "subagents", conversationId: id, availability, agents });
+			},
+		});
 		// The same clock eviction uses, so a scripted clock in a test stamps the events it drives.
 		const log = new EventLog<AgentSessionEvent>(this.options.logCapacity, this.now);
 		const listeners = new Set<EventListener>();
@@ -414,12 +470,19 @@ export class SessionRegistry {
 			}),
 			extensionUi,
 			uiListeners,
+			fleet,
 			memory,
 			// Bound on the next line, once the conversation is in the map: the driver subscribes as it is
 			// created, and the run status it reports is recorded against a conversation `markRun` finds there.
 			turn: undefined as unknown as TurnDriver,
 			lastSettledAt: this.now(),
 		};
+		// The fleet a **previous** process wrote down is on the session's own entries, and reading them needs the
+		// session, so the seed goes here: after the literal, before the insert. Reconstructing is a no-op for a
+		// fresh session, and it must not throw for a session that has no `sessionManager` on it at all (a test
+		// stub). The window the invariant below protects is the insert→driver pair, not this line: this region
+		// already awaits, two lines above.
+		fleet.seed(conversation.session.sessionManager?.getBranch() ?? []);
 		// Invariant, and it is the two lines below that hold it: **no `await` may be introduced between them**,
 		// and the driver is created after this insert and before `seedHistory`. `turn` is a placeholder in the
 		// gap, so an `await` there would let a socket message, a timer or an `evictIdle` pass reach a
@@ -442,6 +505,11 @@ export class SessionRegistry {
 			// which is also where the teardown count belongs, next to the close rather than beside `turn.dispose()`.
 			onDispose: () => {
 				extensionUi.close();
+				// Stop routing this conversation's fleet: after this an emit naming the id finds no store and is
+				// dropped (decision 13), so nothing is folded into rows nobody will ask for and no push window is
+				// armed against a conversation that is gone. Inside the latch, like everything here — a second
+				// teardown returns early, and re-opening a closed store would be worse than leaking this one.
+				closeFleet(id);
 				this.onTeardown?.(id);
 			},
 		});

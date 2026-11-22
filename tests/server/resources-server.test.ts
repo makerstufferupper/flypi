@@ -2,7 +2,7 @@
  * The dispatcher's seam proof (Phase 11.2 T27): a fake resource — `gizmo` — registered from
  * the outside and driven read + write + "unavailable in this process" over a REAL WebSocket, with no
  * change to `src/server/index.ts`. A real resource is `{ field, commands, impl }`; the server needs
- * nothing else. `startFlypiServer` takes the parse union and the impls, merges them over the eight
+ * nothing else. `startFlypiServer` takes the parse union and the impls, merges them over the nine
  * built-ins, and the dispatcher treats `gizmo` exactly like `secrets`.
  *
  * The fake's result frame cannot satisfy `checkServerFrame` — `ResultFrame` stays a closed union, and
@@ -15,10 +15,11 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { Type } from "typebox";
+import { flypiEventBus } from "../../src/agent/bus.ts";
 import { startFlypiServer, type FlypiServerHandle } from "../../src/server/index.ts";
 import { ClientCommandSchema, SubagentAgentsRow, SubagentAgentsSnapshot } from "../../src/server/protocol.ts";
 import { readAgentTypes, type AgentTypeRow, type AgentTypesSnapshot } from "../../src/agent/subagent-agents.ts";
-import { commandTargets, resourceEntries, type ResourceEntry } from "../../src/server/resources-server.ts";
+import { commandTargets, refusal, resourceEntries, type ResourceEntry } from "../../src/server/resources-server.ts";
 import type { ResourceName } from "../../src/shared/resources.ts";
 import { flypiPaths } from "../../src/agent/paths.ts";
 import { harness, toolTurn } from "../helpers/flypi-harness.ts";
@@ -667,4 +668,85 @@ describe("a resource with no table entry says which resource is missing", () => 
 			expect(() => commandTargets(tableWithout(name))).toThrow(new RegExp(`resource '${name}' has no entry in resourceEntries`));
 		});
 	}
+});
+
+/**
+ * The ninth resource (T46.4.5): `subagents`, the first one whose answer is a **conversation's**.
+ *
+ * The two halves of that are separate proofs. The dispatcher must hand the handler the conversation the
+ * command named — `src/server/index.ts` already passes the whole parsed command, so the only thing that can
+ * lose it is this table's own read. And the entry must be optional in `deps`: the command-coverage test above
+ * builds the table as `resourceEntries({ paths, reloadExtensions })`, with **no** optional dep at all, so an
+ * entry that demanded a fleet reader would break that test in a way that looks unrelated (plan risk R4). It
+ * refuses at run time instead, behind the same `available` guard `scheduler`, `secrets` and `memory` use.
+ */
+describe("the subagents resource is optional in the table and conversation-scoped at run time", () => {
+	/** A throwaway root: `resourceEntries` only keeps the paths in its closures, as in the two describes above. */
+	const noFleet = () => resourceEntries({ paths: flypiPaths(mkdtempSync(join(tmpdir(), "flypi-nofleet-"))), reloadExtensions: async () => {} });
+
+	it("refuses to read a fleet in a process that wired no fleet reader", () => {
+		const target = commandTargets(noFleet()).get("subagents");
+		expect(target, "`subagents` is not dispatched as a resource").toBeDefined();
+		expect(target!.direction).toBe("read");
+		// A write direction exists in the guard's shape and nothing else: the shared table gives this resource no
+		// write command, so there is no second sentence to assert — but the guard must speak in one.
+		expect(refusal(target!.impl, "read")).toMatch(/no subagent fleet/);
+		expect(refusal(target!.impl, "write")).toMatch(/no subagent fleet/);
+	});
+
+	it("answers with the fleet of the conversation the command named", () => {
+		const asked: (string | undefined)[] = [];
+		const entries = resourceEntries({
+			paths: flypiPaths(mkdtempSync(join(tmpdir(), "flypi-fleet-"))),
+			reloadExtensions: async () => {},
+			// A reader that only remembers what it was asked for; the assertion is the memory.
+			subagents: (conversationId) => {
+				asked.push(conversationId);
+				return { availability: "available", agents: {} };
+			},
+		});
+		const target = commandTargets(entries).get("subagents")!;
+		expect(target.run({ type: "subagents", conversationId: "conv-a" })).toEqual({ availability: "available", agents: {} });
+		expect(asked).toEqual(["conv-a"]);
+		// The guard's answer flips with the dep, which is what makes the refusal above a guard and not a stub.
+		expect(refusal(target.impl, "read")).toBeNull();
+	});
+});
+
+describe("the subagents resource answers each conversation with its own fleet", () => {
+	/** The `subagents` half of a reply, only typed enough to read it (the fake-frame assertions above explain why). */
+	const fleetOf = (frame: Record<string, unknown>) => frame.subagents as { availability: string; agents: Record<string, unknown> } | undefined;
+
+	it("answers one command with one conversation's rows, over a real socket", async () => {
+		const h = await harness(toolTurn());
+		const server = await startFlypiServer({ registry: h.registry });
+		const client = await connect(server.url, server.token);
+		try {
+			client.send({ type: "newSession", requestId: "n1" });
+			const a = String((await client.for("n1")).conversationId);
+			client.send({ type: "newSession", requestId: "n2" });
+			const b = String((await client.for("n2")).conversationId);
+			expect(a).not.toBe(b);
+
+			// One agent per conversation, each announced on **its own** bus view — the route the process-wide
+			// fleet subscription reads, where the handler's second argument is the conversation
+			// (`src/agent/bus.ts`, plan decision 12).
+			flypiEventBus().view(a).emit("subagents:started", { id: "agent-of-a", type: "general-purpose", description: "only on a" });
+			flypiEventBus().view(b).emit("subagents:started", { id: "agent-of-b", type: "scout", description: "only on b" });
+
+			client.send({ type: "subagents", conversationId: a, requestId: "s1" });
+			const first = await client.for("s1");
+			client.send({ type: "subagents", conversationId: b, requestId: "s2" });
+			const second = await client.for("s2");
+
+			// Each answer names its own row and not the other's — "the fleet" is not a thing a daemon has.
+			expect(Object.keys(fleetOf(first)!.agents)).toEqual(["agent-of-a"]);
+			expect(Object.keys(fleetOf(second)!.agents)).toEqual(["agent-of-b"]);
+		} finally {
+			await client.close();
+			await server.close();
+			h.registry.dispose();
+			h.cleanup();
+		}
+	}, 20_000);
 });

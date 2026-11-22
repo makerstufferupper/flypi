@@ -17,7 +17,7 @@ import { FlypiConfigError } from "../agent/runtime.ts";
 import { mcpStatus } from "../agent/mcp-status.ts";
 import type { FlypiPaths } from "../agent/paths.ts";
 import { COMMAND_TO_RESOURCE, RESOURCES, type ResourceName } from "../shared/resources.ts";
-import type { ClientCommand, PiVersions, SchedulerSnapshot } from "./protocol.ts";
+import type { ClientCommand, PiVersions, SchedulerSnapshot, SubagentsSnapshot } from "./protocol.ts";
 import type { MemoryApi } from "./memory-api.ts";
 import type { SecretsApi } from "./secrets-api.ts";
 
@@ -25,7 +25,7 @@ import type { SecretsApi } from "./secrets-api.ts";
 export type ResourceDirection = "read" | "check" | "write";
 
 /** What the dispatcher hands a handler. The fake resources of the seam test are not `ClientCommand`s. */
-export type ResourceCommand = { type: string; requestId?: string };
+export type ResourceCommand = { type: string; requestId?: string; conversationId?: string };
 
 /**
  * A handler answers with the snapshot to reply on the resource's field, with `null` for a bare ack
@@ -86,6 +86,12 @@ export interface ResourceDeps {
 	piCheck?: () => Promise<PiVersions>;
 	usePi?: (version: string) => Promise<string | null>;
 	scheduler?: () => SchedulerSnapshot;
+	/**
+	 * The fleet of **one conversation** — the only dep here that is asked for by id. `scheduler` above is the
+	 * opposite shape on purpose: that queue belongs to the daemon, this fleet belongs to the session that
+	 * spawned it, so the reader gets the asking command's `conversationId` and answers for it alone.
+	 */
+	subagents?: (conversationId?: string) => SubagentsSnapshot;
 	secrets?: SecretsApi;
 	memory?: MemoryApi;
 }
@@ -129,7 +135,7 @@ async function agentTypesSnapshot(paths: FlypiPaths, imported?: AgentImportRepor
 	}
 }
 
-/** The eight built-in resources, from the shared table's command names and this process's `deps`. */
+/** The nine built-in resources, from the shared table's command names and this process's `deps`. */
 export function resourceEntries(deps: ResourceDeps): Record<ResourceName, BuiltInResourceEntry> {
 	// The commands and fields come from RESOURCES (src/shared/resources.ts), so the dispatcher and the
 	// protocol cannot drift; only the two commands the table cannot name (rollbackPi, piCheck) are added below.
@@ -247,6 +253,24 @@ export function resourceEntries(deps: ResourceDeps): Record<ResourceName, BuiltI
 					if (!report.exists) return `${report.source} does not exist — there is nothing to import from it`;
 					return agentTypesSnapshot(deps.paths, report);
 				},
+			},
+		},
+		subagents: {
+			field: RESOURCES.subagents.field,
+			impl: {
+				// Guarded like `scheduler`, `secrets` and `memory` because it is optional in `deps` the same way
+				// they are — and it has to stay optional: `tests/server/resources-server.test.ts` builds this whole
+				// table with only `paths` and `reloadExtensions`, so a required dep would fail that test for a
+				// reason that looks nothing like this resource.
+				available: () => deps.subagents !== undefined,
+				unavailable: {
+					read: "this flypi process has no subagent fleet to read — `flypi start` serves the conversations that have one",
+					write: "this flypi process has no subagent fleet to read — `flypi start` serves the conversations that have one",
+				},
+				// The asking conversation's own fleet: `src/server/index.ts` hands the whole parsed command to
+				// `run`, so `conversationId` is the routing and dropping it is not a smaller read, it is a
+				// different — wrong — conversation.
+				read: (command) => deps.subagents!(command.conversationId),
 			},
 		},
 	};

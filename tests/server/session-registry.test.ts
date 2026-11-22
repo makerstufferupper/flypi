@@ -1,12 +1,14 @@
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { SessionRegistry } from "../../src/server/session-registry.ts";
+import { flypiEventBus } from "../../src/agent/bus.ts";
+import type { FlypiSession } from "../../src/agent/runtime.ts";
+import { SessionRegistry, type CreateSession } from "../../src/server/session-registry.ts";
 import { startMemoryServer } from "../../src/memory/mcp.ts";
 import { setDigest } from "../../src/memory/recall.ts";
 import { MemoryStore } from "../../src/memory/store.ts";
 import { createTempFlypiRoot, sessionFiles, withProviderConfig } from "../helpers/flypi-root.ts";
-import { firstEvent, harness, settled, toolTurn } from "../helpers/flypi-harness.ts";
+import { firstEvent, harness, settled, stubCreateSession, toolTurn } from "../helpers/flypi-harness.ts";
 import { openTestDb, wordEmbedder } from "../helpers/memory-db.ts";
 import { fauxAssistantMessage, fauxText } from "../helpers/stub-model.ts";
 
@@ -665,6 +667,179 @@ describe("session registry: sessions, switching and forks", () => {
 			await expect(h.registry.setModel(conversation.id, "flypi-stub", "nope")).rejects.toThrow(/is not available/);
 			h.registry.setThinkingLevel(conversation.id, "low");
 			expect(conversation.session.thinkingLevel).toBe("low");
+		} finally {
+			h.registry.dispose();
+			h.cleanup();
+		}
+	});
+});
+
+/**
+ * The conversation's fleet store (T46.4.5): when it opens, what it is seeded from, and when it stops routing.
+ *
+ * The order is the substance of this section. `subagents:ready` is emitted inside the first `session_start`
+ * (`$SA/src/index.ts:847`), and `session_start` is emitted while the session is being created — so a store
+ * opened *after* `createSession` misses the only announcement that conversation ever makes, and availability
+ * resolves to `unavailable` for a conversation that **does** have the extension. Nothing downstream notices:
+ * the panel would just say the fleet cannot be read here.
+ */
+describe("the conversation's fleet store", () => {
+	/**
+	 * The stub `createSession` with one thing added: this conversation emits `subagents:ready` on its own bus
+	 * view **while its session is being created**, which is where `@tintinweb/pi-subagents` emits it — inside
+	 * the first `session_start` (`$SA/src/index.ts:847`), which `createFlypiSession` fires from
+	 * `bindExtensions` (`src/agent/runtime.ts:277`). `after` is the hook for a test that wants to hand back a
+	 * session missing something a real one has.
+	 */
+	function announcing(root: string, authPath: string, after: (session: FlypiSession) => void = () => {}): CreateSession {
+		const inner = stubCreateSession(root, () => [fauxAssistantMessage([fauxText("done")], { timestamp: 0 })], { authPath });
+		return async (options) => {
+			flypiEventBus().view(options.conversationId).emit("subagents:ready", {});
+			const session = await inner(options);
+			after(session);
+			return session;
+		};
+	}
+
+	/** A checkout with the credentials isolated the way `harness()` isolates them (risk 1). */
+	function isolatedRoot(): string {
+		const root = createTempFlypiRoot();
+		writeFileSync(join(root, ".flypi", "agent", "auth.json"), "{}\n");
+		return root;
+	}
+
+	// The race this sub-task exists for. A store opened after `createSession` is a store that was not listening
+	// for the one announcement this conversation makes, and the answer it gives afterwards is not “I do not
+	// know” but “there is no extension here” — for a conversation that has it.
+	it("is open before the session is created, so the `:ready` of `session_start` is not lost", async () => {
+		const root = isolatedRoot();
+		const registry = new SessionRegistry({ root, createSession: announcing(root, join(root, ".flypi", "agent", "auth.json")) });
+		try {
+			const conversation = await registry.create();
+			expect(registry.fleetSnapshot(conversation.id).availability).toBe("available");
+		} finally {
+			registry.dispose();
+			rmSync(root, { recursive: true, force: true });
+		}
+	}, 20_000);
+
+	it("reopens a session holding the fleet its own persisted entries recorded", async () => {
+		const h = await harness(toolTurn());
+		try {
+			const first = await h.registry.create();
+			// A turn first: pi writes the session file on its first message, so a conversation that never spoke
+			// has no file to reopen (`listSessions` says the same thing about a chat you have only started).
+			void h.registry.prompt(first.id, "go");
+			await settled(first.id, h.registry);
+			// What the extension leaves behind for a finished top-level agent, verbatim bar the ids
+			// (`$SA/src/agent-record-entry.ts:25-45`), written into this conversation's own session.
+			first.session.sessionManager.appendCustomEntry("subagents:record", {
+				id: "agent-finished",
+				type: "general-purpose",
+				description: "read SPIKE.md",
+				status: "completed",
+				result: "SPIKE.md names three files",
+				startedAt: 1_764_000_000_000,
+				completedAt: 1_764_000_012_000,
+				handle: "@scout",
+			});
+			const file = first.session.sessionFile!;
+			h.registry.dispose();
+
+			// A conversation that has a history is a conversation whose fleet is already written down: the rows
+			// come from `reconstruct`, because no `:started` is going to re-arrive for an agent that finished in
+			// the previous process.
+			const reopened = await h.registry.switchSession(file);
+			expect(reopened.id).not.toBe(first.id);
+			expect(h.registry.fleetSnapshot(reopened.id).agents["agent-finished"]).toMatchObject({
+				status: "completed",
+				description: "read SPIKE.md",
+				result: "SPIKE.md names three files",
+				handle: "@scout",
+			});
+		} finally {
+			h.registry.dispose();
+			h.cleanup();
+		}
+	}, 20_000);
+
+	it("opens a fleet for a session with no session manager to reconstruct from", async () => {
+		// A stub session that never had a `SessionManager` on it: seeding is then a no-op rather than a TypeError
+		// taken while the conversation is being built, which is the only moment where nothing could catch it.
+		// The real manager goes back as soon as the conversation exists, so the session underneath is still
+		// disposable — pi's own `dispose()` reads its `SessionManager`.
+		let restore: (() => void) | undefined;
+		const root = isolatedRoot();
+		const registry = new SessionRegistry({
+			root,
+			createSession: announcing(root, join(root, ".flypi", "agent", "auth.json"), (session) => {
+				const manager = session.sessionManager;
+				Object.defineProperty(session, "sessionManager", { value: undefined, configurable: true });
+				restore = () => Object.defineProperty(session, "sessionManager", { value: manager, configurable: true });
+			}),
+		});
+		try {
+			const conversation = await registry.create();
+			restore!();
+			// The `:ready` still counted — the store was open — and the fleet it reconstructs is simply empty.
+			expect(registry.fleetSnapshot(conversation.id)).toEqual({ availability: "available", agents: {} });
+		} finally {
+			restore?.();
+			registry.dispose();
+			rmSync(root, { recursive: true, force: true });
+		}
+	}, 20_000);
+
+	it("stops routing the fleet once the conversation is torn down", async () => {
+		const h = await harness(toolTurn());
+		try {
+			const conversation = await h.registry.create();
+			const frames: unknown[] = [];
+			h.registry.attachUi(conversation.id, (frame) => frames.push(frame));
+			h.registry.dispose();
+
+			// After teardown an emit for that conversation routes nowhere: nothing throws, no row is folded in,
+			// and no push window is armed — so nothing arrives behind it either.
+			expect(() => flypiEventBus().view(conversation.id).emit("subagents:started", { id: "late", type: "general-purpose", description: "after teardown" })).not.toThrow();
+			flypiEventBus().view(conversation.id).emit("subagents:ready", {});
+			await new Promise((resolve) => setTimeout(resolve, 400)); // past the 250 ms window a changed row arms
+			expect(frames).toEqual([]);
+			expect(() => h.registry.fleetSnapshot(conversation.id)).toThrow(/unknown conversation/);
+		} finally {
+			h.cleanup();
+		}
+	}, 20_000);
+
+	it("re-arms availability when the extensions are reloaded", async () => {
+		const h = await harness(toolTurn());
+		try {
+			const conversation = await h.registry.create();
+			flypiEventBus().view(conversation.id).emit("subagents:ready", {});
+			expect(h.registry.fleetSnapshot(conversation.id).availability).toBe("available");
+
+			// A reload re-binds the extensions (`reloadExtensions`' own comment), which re-emits `session_start`
+			// and so re-arrives at `:ready`. The store has to ask the question again rather than hold the old
+			// answer through a reload that could have taken the extension away — or brought it.
+			await h.registry.reloadExtensions();
+			expect(h.registry.fleetSnapshot(conversation.id).availability).toBe("unknown");
+
+			// And the window it just opened is a live one: the announcement that follows the rebind answers it.
+			flypiEventBus().view(conversation.id).emit("subagents:ready", {});
+			expect(h.registry.fleetSnapshot(conversation.id).availability).toBe("available");
+		} finally {
+			h.registry.dispose();
+			h.cleanup();
+		}
+	}, 20_000);
+
+	it("refuses to answer a fleet snapshot with no conversation to read", async () => {
+		const h = await harness(toolTurn());
+		try {
+			// The command schema makes the id required, so this is the typed caller that skipped it — and the
+			// one thing this reader must not do is guess a conversation, which is the bug the resource is here
+			// to avoid having.
+			expect(() => h.registry.fleetSnapshot()).toThrow(/needs a conversation id/);
+			expect(() => h.registry.fleetSnapshot("never-opened")).toThrow(/unknown conversation/);
 		} finally {
 			h.registry.dispose();
 			h.cleanup();

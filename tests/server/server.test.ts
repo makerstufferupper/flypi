@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
+import { flypiEventBus } from "../../src/agent/bus.ts";
 import { startFlypiServer, type FlypiServerHandle } from "../../src/server/index.ts";
 import { checkServerFrame, PROTOCOL_VERSION, type ClientCommand, type EventFrame, type ServerFrame } from "../../src/server/protocol.ts";
 import { MAX_ATTACHMENT_BYTES } from "../../src/shared/attachments.ts";
@@ -1118,4 +1119,98 @@ describe("the daemon's surface", () => {
 			h.cleanup();
 		}
 	});
+});
+
+/**
+ * The fleet over the wire (T46.4.5): the snapshot a page asks for, and the frame it is pushed.
+ *
+ * Two guarantees, so two tests. The **answer** is the asking conversation's fleet and nothing else — the one
+ * per-conversation resource, where `scheduler`'s queue belongs to the daemon. The **push** is
+ * `ExtensionUiFrame`'s sibling on the unseq'd channel (`src/server/index.ts:239-240`): delivered once to the
+ * sockets attached at the moment it fires, never numbered, never in the `EventLog`, never replayed — and a
+ * page that was not attached recovers by re-reading the snapshot, which is the second test's last line.
+ */
+describe("the subagents fleet over the wire", () => {
+	/** The conversation a `newSession` opened, or a failure saying what came back instead. */
+	async function created(client: Client, requestId: string): Promise<string> {
+		client.send({ type: "newSession", requestId });
+		const frame = await client.next((candidate) => candidate.type === "result" && candidate.requestId === requestId);
+		if (frame.type !== "result" || !frame.conversationId) throw new Error("newSession answered with no conversation");
+		return frame.conversationId;
+	}
+
+	it("answers a `subagents` command with that conversation's snapshot", async () => {
+		const h = await harness(toolTurn());
+		const handle = await startFlypiServer({ registry: h.registry });
+		const client = await connect(handle.url, handle.token);
+		try {
+			const conversationId = await created(client, "n1");
+			// The extension introducing itself, which is all `subagents:ready` ever says
+			// (`$SA/src/index.ts:847`, inside the first `session_start`).
+			flypiEventBus().view(conversationId).emit("subagents:ready", {});
+
+			client.send({ type: "subagents", conversationId, requestId: "s1" });
+			const answered = await client.next((candidate) => candidate.type === "result" && candidate.requestId === "s1");
+			// Both halves present on a conversation with nothing on it: an empty fleet is **said**, never implied,
+			// so the panel never has to choose between "no agents", "no extension" and "no answer".
+			expect(answered.type === "result" && answered.subagents).toEqual({ availability: "available", agents: {} });
+		} finally {
+			await client.close();
+			await handle.close();
+			h.registry.dispose();
+			h.cleanup();
+		}
+	}, 20_000);
+
+	it("pushes one frame to an attached socket and replays none of it", async () => {
+		const h = await harness(toolTurn());
+		const handle = await startFlypiServer({ registry: h.registry });
+		let client = await connect(handle.url, handle.token);
+		try {
+			const conversationId = await created(client, "n1");
+			// A changed row, and one frame carrying it once the coalescing window closes
+			// (`src/agent/fleet.ts`, decision 8). No `:ready` here, so the frame also answers the availability
+			// question the same way the snapshot does: still open.
+			flypiEventBus().view(conversationId).emit("subagents:started", { id: "agent-1", type: "general-purpose", description: "read SPIKE.md" });
+			const pushed = await client.next((candidate) => candidate.type === "subagents", 5_000);
+			expect(pushed.type === "subagents" && pushed.conversationId).toBe(conversationId);
+			expect(pushed.type === "subagents" && pushed.availability).toBe("unknown");
+			expect(Object.keys(pushed.type === "subagents" ? pushed.agents : {})).toEqual(["agent-1"]);
+
+			// One frame for one change — the window is not restarted behind the page's back.
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			expect(client.frames.filter((candidate) => candidate.type === "subagents")).toHaveLength(1);
+
+			// Answer the availability question before disconnecting, so the 5 s discovery window cannot expire
+			// during the reconnect below: that flip is a live push, and this test is about what a reconnect does
+			// **not** bring back.
+			flypiEventBus().view(conversationId).emit("subagents:ready", {});
+			await client.next((candidate) => candidate.type === "subagents", 5_000);
+
+			// A turn, so the replay below has something to replay: the proof is that the fleet frame is not
+			// among what comes back.
+			client.send({ type: "prompt", conversationId, text: "go", requestId: "p1" });
+			await client.next((candidate) => candidate.type === "event" && candidate.event.type === "agent_settled", 20_000);
+			await client.close();
+
+			// Reconnect and resume from the start. `resume` is answered by the replay itself, with no `result`.
+			client = await connect(handle.url, handle.token);
+			client.send({ type: "resume", conversationId, afterSeq: 0 });
+			await client.next((candidate) => candidate.type === "event" && candidate.event.type === "agent_settled" && candidate.replay === true, 10_000);
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			expect(client.frames.some((candidate) => candidate.type === "event")).toBe(true);
+			expect(client.frames.some((candidate) => candidate.type === "subagents")).toBe(false);
+
+			// And what the page missed is in the snapshot it can take instead — that is the recovery, not a
+			// promise that a late frame will turn up.
+			client.send({ type: "subagents", conversationId, requestId: "s2" });
+			const answered = await client.next((candidate) => candidate.type === "result" && candidate.requestId === "s2");
+			expect(answered.type === "result" && Object.keys(answered.subagents!.agents)).toEqual(["agent-1"]);
+		} finally {
+			await client.close();
+			await handle.close();
+			h.registry.dispose();
+			h.cleanup();
+		}
+	}, 30_000);
 });

@@ -78,6 +78,9 @@ const commands: ClientCommand[] = [
 	// holds and the write takes no options, which is what keeps the panel's Import a button rather than a form.
 	{ type: "subagentAgents", requestId: "r22" },
 	{ type: "importSubagentAgents", requestId: "r23" },
+	// The fleet snapshot is the first resource whose answer belongs to a conversation rather than to the
+	// process, so the command names the conversation it asks about, as `prompt`/`resume`/`renameSession` do.
+	{ type: "subagents", conversationId: "c1", requestId: "r24" },
 ];
 
 describe("protocol: client commands round-trip through the schemas", () => {
@@ -520,6 +523,47 @@ describe("protocol: the subagents push frame", () => {
 		// is open, so nothing about the push can be read off what a `result` happens to accept.
 		expect(checkServerFrame({ ...frame, requestId: "r25" }).ok).toBe(false);
 		expect(checkServerFrame({ type: "subagents", conversationId: "fleet-1", subagents: { availability: frame.availability, agents: frame.agents } }).ok).toBe(false);
+	});
+});
+
+/**
+ * The read half of the fleet: the `subagents` command and the `subagents` field of the answer (T46.4.5).
+ *
+ * `scheduler`'s own comment says its queue "belongs to the daemon, not to a conversation"
+ * (`src/server/resources-server.ts`), and that is the shape this resource deliberately does **not** copy: one
+ * daemon holds many conversations and each has its own subagents. So the command carries `conversationId`,
+ * and a schema that lost it would not be a smaller command — it would be the same command asking the wrong
+ * thing, silently, because `ClientCommandSchema`'s arms are open objects: an extra `conversationId` on the
+ * wire would parse fine against a schema that stopped declaring it. That is what the reject below is for.
+ */
+describe("protocol: the subagents snapshot command and the result field", () => {
+	/** The smallest row a snapshot can carry — the four fields `blankRow` always writes. */
+	const row = { id: "agent-1", type: "general-purpose", description: "read SPIKE.md", status: "running", depth: 1 };
+
+	it("asks for one conversation's fleet, and refuses a command that names none", () => {
+		expect(parseClientCommand('{"type":"subagents","conversationId":"c1","requestId":"r24"}').ok).toBe(true);
+		// No conversation, and the degenerate one: `agents` is keyed per conversation, so there is no "the
+		// fleet" for a daemon holding two, and an empty id routes nowhere.
+		for (const raw of ['{"type":"subagents"}', '{"type":"subagents","conversationId":""}', '{"type":"subagents","conversationId":7}']) {
+			expect(parseClientCommand(raw).ok, raw).toBe(false);
+		}
+	});
+
+	it("answers on the `subagents` field with the whole snapshot", () => {
+		// The same two fields the push frame spells out flat (plan risk R11): a page that took a snapshot on
+		// attach and a late frame say the same thing about the same fleet.
+		const subagents = { availability: "available", agents: { [row.id]: row } };
+		expect(checkServerFrame({ type: "result", requestId: "r24", conversationId: "c1", subagents }).ok).toBe(true);
+		// A conversation with no agent on it is a real answer: both halves present, one of them empty.
+		expect(checkServerFrame({ type: "result", requestId: "r24", subagents: { availability: "unknown", agents: {} } }).ok).toBe(true);
+		// Half a snapshot is not. A page cannot tell "this fleet is empty" from "the read went wrong", and the
+		// whole reason `availability` is on the wire is that those two are different answers.
+		expect(checkServerFrame({ type: "result", requestId: "r24", subagents: { availability: "available" } }).ok).toBe(false);
+		expect(checkServerFrame({ type: "result", requestId: "r24", subagents: { agents: {} } }).ok).toBe(false);
+		expect(checkServerFrame({ type: "result", requestId: "r24", subagents: { availability: "maybe", agents: {} } }).ok).toBe(false);
+		// `SubagentsSnapshot` is `additionalProperties: false`, so the one field that belongs to the *push*
+		// rather than to the answer — the conversation it was routed to — cannot ride in inside the snapshot.
+		expect(checkServerFrame({ type: "result", requestId: "r24", subagents: { ...subagents, conversationId: "c1" } }).ok).toBe(false);
 	});
 });
 
