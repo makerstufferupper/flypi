@@ -24,7 +24,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flypiEventBus } from "../../src/agent/bus.ts";
-import { closeFleet, type FleetStore, installFleetBus, isTerminalStatus, openFleet, reconstruct, reduceFleet, type FleetRow } from "../../src/agent/fleet.ts";
+import { closeFleet, type FleetStore, installFleetBus, isTerminalStatus, openFleet, reconstruct, reduceFleet, type FleetRow, type SubagentsSnapshot } from "../../src/agent/fleet.ts";
 
 interface Recorded {
 	channel: string;
@@ -62,6 +62,11 @@ interface EntryFixture {
 const entries = JSON.parse(readFileSync(join(import.meta.dirname, "..", "fixtures", "subagents", "record-entries.json"), "utf8")) as EntryFixture;
 
 const NOW = 1_764_000_000_000;
+/**
+ * The store's push window — `COALESCE_MS` in `src/agent/fleet.ts`, spelled out rather than imported: a
+ * window that moves is a decision, and it should show up as a red test that names 250 ms.
+ */
+const PUSH_WINDOW = 250;
 /** The one background spawn recorded end to end (log:112,113,125,127). */
 const SPAWNED = "1cccd36f-2429-475";
 /** The depth-2 child that only ever appeared in a `:usage` payload (log:179). */
@@ -416,6 +421,7 @@ describe("FleetStore — routed by conversation over the real router", () => {
 	});
 
 	it("two conversations carry two independent fleets", () => {
+		vi.useFakeTimers();
 		installFleetBus();
 		let pushesA = 0;
 		let pushesB = 0;
@@ -433,11 +439,15 @@ describe("FleetStore — routed by conversation over the real router", () => {
 		emit("fleet-independent-b", usageNested!.channel, usageNested!.data);
 		expect(Object.keys(b.snapshot().agents)).toEqual([NESTED]);
 		expect(Object.keys(a.snapshot().agents)).toEqual([SPAWNED]);
+		// Both windows pass. The rows above are already folded — the push is what waits (T46.4.4) — and one
+		// frame is each conversation's one change's due.
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushesA).toBe(1);
 		expect(pushesB).toBe(1);
 	});
 
 	it("hears what the conversation emits and not what the host emits into it", () => {
+		vi.useFakeTimers();
 		installFleetBus();
 		let pushes = 0;
 		const id = "fleet-host-direction";
@@ -447,6 +457,9 @@ describe("FleetStore — routed by conversation over the real router", () => {
 		// The host speaking into one conversation (`bus.ts`'s `emitTo`, which skips the `h\0` key on
 		// purpose) is not something that conversation's extensions said, so it is not a fleet event.
 		flypiEventBus().emitTo(id, started!.channel, { ...started!.data, id: "host-emitted-agent" });
+		// The window passes, so the zero below is "nothing was ever scheduled" and not "nothing was counted
+		// yet": an implementation that pushed on a host emit — now or in a window — would have pushed by now.
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(0);
 		expect(Object.keys(store.snapshot().agents)).toEqual([]);
 		emit(id, started!.channel, started!.data);
@@ -541,6 +554,7 @@ describe("FleetStore — routed by conversation over the real router", () => {
 	});
 
 	it("installFleetBus() twice subscribes once", () => {
+		vi.useFakeTimers();
 		// Decision 12: nine subscriptions for the process, not nine per conversation — one listener per
 		// conversation on a shared channel name is the `MaxListenersExceededWarning` `bus.ts:70-77`
 		// documents and refuses to silence.
@@ -551,16 +565,20 @@ describe("FleetStore — routed by conversation over the real router", () => {
 			pushes += 1;
 		});
 		emit("fleet-double-install", started!.channel, started!.data);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(1);
 		emit("fleet-double-install", usageTop!.channel, usageTop!.data);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(2);
 		expect(store.snapshot().agents[SPAWNED]!.model).toBe(usageTop!.data.model);
 		// A second set of subscriptions hides behind both rows above, which is worth saying out loud: two
 		// listeners for one emit both call `apply`, and `reduceFleet` hands back the object it was given the
-		// second time, so a double install still pushes exactly once. What a duplicate cannot hide behind is
-		// a clock that moves between the two calls — `:steered` stamps `steeredAt` with the store's own clock
-		// because neither payload shape carries a time (`$SA/src/index.ts:619,3114`) — so one steer reaching
-		// one store twice, twice apart, is one push for one subscription and two pushes for two.
+		// second time, so a double install still pushes exactly once — and once the frame is coalesced, even a
+		// duplicate that *did* change the row lands in the one open window. So the push count is not what
+		// catches a duplicate; the row is. `:steered` stamps `steeredAt` with the store's own clock because
+		// neither payload shape carries a time (`$SA/src/index.ts:619,3114`), so one steer applied twice with a
+		// clock that moves between the applies leaves a `steeredAt` one tick later than one apply does — and
+		// the assertion below wants the one-apply answer.
 		let tick = 0;
 		let steers = 0;
 		const id = "fleet-double-install-steer";
@@ -572,13 +590,16 @@ describe("FleetStore — routed by conversation over the real router", () => {
 			now: () => ++tick,
 		});
 		emit(id, started!.channel, started!.data);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(steers).toBe(1);
 		emit(id, "subagents:steered", { id: SPAWNED, message: "once" });
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(steers).toBe(2);
 		expect(ticking.snapshot().agents[SPAWNED]!.steeredAt).toBe(2);
 	});
 
 	it("the store pushes on a change and not on a no-op", () => {
+		vi.useFakeTimers();
 		installFleetBus();
 		let pushes = 0;
 		const id = "fleet-push";
@@ -589,20 +610,28 @@ describe("FleetStore — routed by conversation over the real router", () => {
 			emit(id, event.channel, event.data);
 		};
 		emitRow(started!);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(1);
 		// The same event again: `reduceFleet` hands back the identical object, and that identity is what
-		// lets the store skip a push instead of comparing snapshots (decision 1, T46.4.5's coalescer).
+		// lets the store skip a push instead of comparing snapshots (decision 1, T46.4.5's coalescer). The
+		// window is advanced on the way past it, so "no push" here means nothing was armed for it.
 		emitRow(started!);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(1);
 		emitRow(created!);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(2);
 		emitRow(created!);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(2);
 		// `:disposed` and `:compacted` say nothing about this fleet (decision 4), so they push nothing.
 		emit("fleet-push", "subagents:disposed", {});
 		emit(id, "subagents:compacted", started!.data);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(2);
-		// Availability is part of the snapshot, so resolving it is a change a reader is owed — once.
+		// Availability is part of the snapshot, so resolving it is a change a reader is owed — once, and
+		// without waiting for a window: the rows are the fire hose the coalescer exists for, and this is the
+		// answer a page is waiting on (`schedulePush`'s note).
 		emit(id, "subagents:ready", {});
 		expect(pushes).toBe(3);
 		emit(id, "subagents:ready", {});
@@ -623,6 +652,7 @@ describe("FleetStore — routed by conversation over the real router", () => {
 	});
 
 	it("closeFleet drops the store and its conversation stops routing", () => {
+		vi.useFakeTimers();
 		installFleetBus();
 		let pushes = 0;
 		const id = "fleet-close";
@@ -632,9 +662,13 @@ describe("FleetStore — routed by conversation over the real router", () => {
 			pushes += 1;
 		} });
 		emit(id, started!.channel, started!.data);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(1);
 		closeFleet(id);
 		emit(id, usageTop!.channel, usageTop!.data);
+		// Nothing armed on the way past, because a closed store folds nothing: the window that would have
+		// carried this is not waiting either (`close()` clears it).
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(1);
 		expect(store.snapshot().agents[SPAWNED]!.model).toBeUndefined();
 	});
@@ -682,6 +716,7 @@ describe("FleetStore — routed by conversation over the real router", () => {
 	});
 
 	it("apply() after close() folds nothing in", () => {
+		vi.useFakeTimers();
 		installFleetBus();
 		let pushes = 0;
 		const id = "fleet-close-apply";
@@ -690,6 +725,7 @@ describe("FleetStore — routed by conversation over the real router", () => {
 		});
 		emit(id, started!.channel, started!.data);
 		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
+		vi.advanceTimersByTime(PUSH_WINDOW);
 		expect(pushes).toBe(1);
 		closeFleet(id);
 		// Straight at the handle rather than through the bus: the router stopped routing that id at close,
@@ -710,6 +746,144 @@ describe("FleetStore — routed by conversation over the real router", () => {
 		// during teardown gets the last known state instead of an exception.
 		expect(() => store.snapshot()).not.toThrow();
 		expect(store.snapshot().availability).toBe("unknown");
+		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// T46.4.4 — the coalescer: at most one push per window
+// ---------------------------------------------------------------------------
+
+/**
+ * `subagents:usage` fires once per assistant message per agent (`$SA/src/index.ts:603-617`, deliberately
+ * ungated by `reportUsage`), so a sixteen-agent fan-out is a frame every 200 ms unless something throttles it
+ * (plan decision 8). The store's answer is one trailing 250 ms window.
+ *
+ * Three tests, because a coalescer fails in three different ways and each test is the only one that sees one
+ * of them. Counting pushes alone cannot see any of it — a coalescer that swallows every push has a perfect
+ * push count — so each test also reads what the push handed its reader (`push()` takes nothing; the reader
+ * re-reads `snapshot()`, which is the value the frame carries).
+ *
+ * The window is **250 ms wide and fixed**: it is armed by the first change and not pushed along by the ones
+ * after it, so a busy fleet still reports every quarter second rather than starving. The tests therefore
+ * assert both edges — nothing out at 249 ms, one frame at 250 — which is also what makes them notice the
+ * window itself changing (`COALESCE_MS = 0` pushes at once and fails the 249 ms row).
+ */
+describe("FleetStore — one push per 250 ms window", () => {
+	/** Ids this section opened, dropped afterwards so no store outlives its conversation. */
+	const opened: string[] = [];
+
+	afterEach(() => {
+		for (const id of opened) closeFleet(id);
+		opened.length = 0;
+		vi.useRealTimers();
+	});
+
+	/** Emit as an extension does: from inside the conversation, on its own view of the process bus. */
+	function emit(conversationId: string, channel: string, data: unknown): void {
+		flypiEventBus().view(conversationId).emit(channel, data);
+	}
+
+	/**
+	 * A store that keeps one entry per push: the snapshot read **at the push**, which is what the frame will
+	 * carry. Rows move as events fold, so reading them after the fact would show every change in every frame
+	 * and prove nothing about when a reader was told.
+	 */
+	function tracking(conversationId: string): { store: FleetStore; frames: SubagentsSnapshot[] } {
+		opened.push(conversationId);
+		const frames: SubagentsSnapshot[] = [];
+		let current: FleetStore | undefined;
+		const store = openFleet(conversationId, {
+			push: () => {
+				frames.push(current!.snapshot());
+			},
+			now: () => NOW,
+		});
+		current = store;
+		return { store, frames };
+	}
+
+	it("folds two changes in one window into one push that carries both", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		const { store, frames } = tracking("fleet-coalesce-both");
+		emit("fleet-coalesce-both", started!.channel, started!.data);
+		emit("fleet-coalesce-both", usageTop!.channel, usageTop!.data);
+		// The window is trailing: the rows are already folded, and nothing has been pushed while it is open.
+		vi.advanceTimersByTime(PUSH_WINDOW - 1);
+		expect(frames.length).toBe(0);
+		expect(store.snapshot().agents[SPAWNED]!.model).toBe(usageTop!.data.model);
+		vi.advanceTimersByTime(1);
+		expect(frames.length).toBe(1);
+		// One frame, and it carries the *latest* state rather than the state as of the first change: a
+		// leading-edge push, or one that fires on the first change and goes quiet, has `type` and no `model`.
+		expect(frames[0]!.agents[SPAWNED]!.type).toBe("general-purpose");
+		expect(frames[0]!.agents[SPAWNED]!.model).toBe(usageTop!.data.model);
+	});
+
+	it("pushes again for a change that arrives after the window", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		const { store, frames } = tracking("fleet-coalesce-again");
+		emit("fleet-coalesce-again", started!.channel, started!.data);
+		vi.advanceTimersByTime(PUSH_WINDOW);
+		expect(frames.length).toBe(1);
+		expect(frames[0]!.agents[SPAWNED]!.model).toBeUndefined();
+		// A coalescer that pushed once and stayed quiet passes the test above and fails here.
+		emit("fleet-coalesce-again", usageTop!.channel, usageTop!.data);
+		vi.advanceTimersByTime(PUSH_WINDOW - 1);
+		expect(frames.length).toBe(1);
+		vi.advanceTimersByTime(1);
+		expect(frames.length).toBe(2);
+		expect(frames[1]!.agents[SPAWNED]!.model).toBe(usageTop!.data.model);
+		// The frame already sent keeps what it was sent — `reduceFleet` is copy-on-write, so a later fold
+		// cannot rewrite a snapshot a reader has in hand.
+		expect(frames[0]!.agents[SPAWNED]!.model).toBeUndefined();
+		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
+	});
+
+	it("pushes nothing and arms nothing for an event that changed nothing", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		const { store, frames } = tracking("fleet-coalesce-noop");
+		// The discovery window is the one timer armed on an idle store, so `getTimerCount` below means
+		// something: an armed coalescer would make it two. (They are two timers on purpose — one answers "is
+		// pi-subagents here", the other "how often do pages re-render" — and merging them is not on.)
+		expect(vi.getTimerCount()).toBe(1);
+		// A real change first, so the no-op below is a no-op on a row that exists rather than a fresh mint.
+		emit("fleet-coalesce-noop", started!.channel, started!.data);
+		expect(vi.getTimerCount()).toBe(2);
+		vi.advanceTimersByTime(PUSH_WINDOW);
+		expect(frames.length).toBe(1);
+		expect(vi.getTimerCount()).toBe(1);
+		// The identity contract, straight from the reducer: a repeat folds back to the object it was handed,
+		// and that identity — not a snapshot comparison — is what the store reads to decide not to schedule.
+		const rows = store.snapshot().agents;
+		expect(reduceFleet(rows, started!.channel, started!.data, NOW)).toBe(rows);
+		emit("fleet-coalesce-noop", started!.channel, started!.data);
+		expect(store.snapshot().agents).toBe(rows);
+		expect(vi.getTimerCount()).toBe(1);
+		emit("fleet-coalesce-noop", started!.channel, started!.data);
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(PUSH_WINDOW);
+		expect(frames.length).toBe(1);
+	});
+
+	// The window is armed by a change and outlives the code that made it, so the conversation's teardown owns
+	// it: `close()` already stops the availability timer for the same reason (`closeFleet`'s note), and a frame
+	// pushed into a conversation whose listeners are gone is a frame nobody reads.
+	it("drops a window that had not fired when the store closed", () => {
+		vi.useFakeTimers();
+		installFleetBus();
+		const { store, frames } = tracking("fleet-coalesce-close");
+		emit("fleet-coalesce-close", started!.channel, started!.data);
+		expect(vi.getTimerCount()).toBe(2);
+		closeFleet("fleet-coalesce-close");
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(PUSH_WINDOW);
+		expect(frames.length).toBe(0);
+		// The rows survive the close — `snapshot()` keeps answering (the teardown's last read is owed a
+		// state) — it is the frame that is gone.
 		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
 	});
 });

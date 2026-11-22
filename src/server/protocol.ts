@@ -475,6 +475,98 @@ export const ImportSubagentAgentsCommand = Type.Object({
 });
 
 /**
+ * What a row says an agent is doing. The four terminal names are the split the extension emits
+ * (`completed`/`error`/`stopped`/`aborted`); `running` is a live one, and `interrupted` is flypi's own word
+ * for a row reconstructed from a persisted entry that carries neither a terminal status nor a completion time
+ * (`.scratch/plans/t46-4-plan.md` decision 6 — 0.26.2's records never produce one, so this is the label that
+ * stays unused rather than one the page can ignore).
+ */
+const FleetStatus = Type.Union([
+	Type.Literal("running"),
+	Type.Literal("completed"),
+	Type.Literal("error"),
+	Type.Literal("stopped"),
+	Type.Literal("aborted"),
+	Type.Literal("interrupted"),
+]);
+
+/**
+ * One subagent of one conversation, as its events described it (`src/agent/fleet.ts`'s `reduceFleet`,
+ * `.scratch/plans/t46-subagents-plan.md` §T46.4).
+ *
+ * This is `FleetRow` (`src/agent/fleet.ts`) written a second time on purpose: that module is the pure half
+ * and must not import from `src/server/*`, so nothing is generated between the two. The pairing is pinned in
+ * `tests/server/protocol.test.ts` — every key of the interface is declared here, and a row `reduceFleet`
+ * actually produced off the recorded fixtures validates.
+ *
+ * Two fields decide themselves here rather than in the reducer. There is **no `outputFile`**: it is on no
+ * `subagents:*` payload and on no persisted entry, so a declared field would read `undefined` after every
+ * reload and the page could never tell "no file" from "lost" (plan decision 2) — and the row is
+ * `additionalProperties: false`, which is what makes the wire refuse it: a typebox object is open by default,
+ * and an open row would pass an extra field through as though it were declared. `sessionFile` is the opposite
+ * case: it is on the persisted entry and on no event, which is what leaves the drilldown a target after a
+ * reload. And `usage` is pi's own `Usage` kept verbatim, cost included, so it is `Type.Unknown()` rather than
+ * a row of cost fields nobody computed the units of.
+ */
+export const FleetRowSchema = Type.Object({
+	/** The extension's agent id, which is how the rows are keyed and how the drilldown asks. */
+	id: Type.String({ minLength: 1, maxLength: 512 }),
+	/** The agent type, `""` until an event names one — the same shape as `description` below. */
+	type: Type.String(),
+	description: Type.String(),
+	status: FleetStatus,
+	/** Nesting depth; a top-level agent is 1. */
+	depth: Type.Number(),
+	/** A nested child's parent; a workflow member carries `workflowId` and not this. */
+	parentAgentId: Type.Optional(Type.String()),
+	workflowId: Type.Optional(Type.String()),
+	model: Type.Optional(Type.String()),
+	thinking: Type.Optional(Type.String()),
+	/** Only when pi clamped the level the caller asked for. */
+	requestedThinking: Type.Optional(Type.String()),
+	handle: Type.Optional(Type.String()),
+	alias: Type.Optional(Type.String()),
+	sessionFile: Type.Optional(Type.String()),
+	usage: Type.Optional(Type.Unknown()),
+	/** Epoch ms. `startedAt`/`completedAt` are the payload's own when it carries one, else when flypi heard it. */
+	startedAt: Type.Optional(Type.Number()),
+	completedAt: Type.Optional(Type.Number()),
+	durationMs: Type.Optional(Type.Number()),
+	toolUses: Type.Optional(Type.Number()),
+	result: Type.Optional(Type.String()),
+	error: Type.Optional(Type.String()),
+	/** When flypi *noticed* the steer: no `:steered` payload in any version carries a time. */
+	steeredAt: Type.Optional(Type.Number()),
+	isBackground: Type.Optional(Type.Boolean()),
+}, { additionalProperties: false });
+
+export type FleetRow = Static<typeof FleetRowSchema>;
+
+/**
+ * Whether pi-subagents answers on this conversation at all. `unknown` is the open question and stays on the
+ * wire: a session that excludes the extension is indistinguishable from the extension not being installed, so
+ * discovery has a timeout and expiry is "not available here" (`$SA/docs/rpc.md:374-376`, plan decision 7). A
+ * page has to be able to tell those three apart, which is why the schema keeps all three.
+ */
+const FleetAvailability = Type.Union([Type.Literal("unknown"), Type.Literal("available"), Type.Literal("unavailable")]);
+
+/** The fleet keyed by agent id — the same key the events used, so a page never re-keys what it already has. */
+const FleetAgents = Type.Record(Type.String(), FleetRowSchema);
+
+/**
+ * One conversation's fleet: whether the extension answers here, and every agent its events named. It is what
+ * the push frame spells out flat and what a snapshot answer carries whole under its own `subagents` field
+ * (`SubagentsFrame` below; the `subagents` resource is T46.4.5). `src/agent/fleet.ts`'s `SubagentsSnapshot`
+ * is the same shape declared a second time, for the same reason as `FleetRowSchema`.
+ */
+export const SubagentsSnapshot = Type.Object({
+	availability: FleetAvailability,
+	agents: FleetAgents,
+}, { additionalProperties: false });
+
+export type SubagentsSnapshot = Static<typeof SubagentsSnapshot>;
+
+/**
  * Which pi answers, what is on disk to move to, and what the daemon's daily registry answer said (Phase 8.4,
  * docs/pi-upgrades.md). `latest`/`next` are absent until the daemon has asked — the request itself reaches no
  * network, the same rule `packages` follows.
@@ -1064,6 +1156,31 @@ export const ExtensionUiFrame = Type.Object({
 	dialogId: Type.Optional(Id),
 });
 
+/**
+ * The conversation's fleet changed, so every page following it re-renders (`src/agent/fleet.ts`,
+ * `.scratch/plans/t46-4-plan.md` decisions 8 and 11).
+ *
+ * `ExtensionUiFrame`'s sibling on the unseq'd channel: this is not a pi event, so it has no `seq` to dedupe
+ * against, nothing in the `EventLog` and nothing to replay — a page that was not attached re-snapshots
+ * (`src/server/index.ts:239-240`). `additionalProperties: false` is what keeps it seqless rather than merely
+ * seqless today: typebox leaves an object open by default, so a `seq` would otherwise ride in unnoticed onto
+ * a channel that cannot answer for one. The tests hold the assertion that refuses a frame carrying one.
+ *
+ * The fields are the snapshot's two, flat — the same object a snapshot answer puts under its `subagents`
+ * field, which is how a page reconciles a late frame with the snapshot it took on attach. Told apart from
+ * that answer by `type`: `"subagents"` here, `"result"` there (plan risk R11; `tests/server/protocol.test.ts`
+ * pins it in a test named for it).
+ *
+ * The sender coalesces: at most one frame per 250 ms, and none at all when the event changed nothing, because
+ * `subagents:usage` arrives once per assistant message per agent.
+ */
+export const SubagentsFrame = Type.Object({
+	type: Type.Literal("subagents"),
+	conversationId: Id,
+	availability: FleetAvailability,
+	agents: FleetAgents,
+}, { additionalProperties: false });
+
 export const ErrorFrame = Type.Object({
 	type: Type.Literal("error"),
 	message: Type.String(),
@@ -1073,13 +1190,14 @@ export const ErrorFrame = Type.Object({
 	requestId: Type.Optional(RequestId),
 });
 
-export const ServerFrameSchema = Type.Union([HelloFrame, EventFrame, ResultFrame, McpAuthFrame, ExtensionUiFrame, ErrorFrame]);
+export const ServerFrameSchema = Type.Union([HelloFrame, EventFrame, ResultFrame, McpAuthFrame, ExtensionUiFrame, SubagentsFrame, ErrorFrame]);
 export type HelloFrame = Static<typeof HelloFrame>;
 export type EventFrame = Static<typeof EventFrame>;
 export type ResultFrame = Static<typeof ResultFrame>;
 export type ErrorFrame = Static<typeof ErrorFrame>;
 export type McpAuthFrame = Static<typeof McpAuthFrame>;
 export type ExtensionUiFrame = Static<typeof ExtensionUiFrame>;
+export type SubagentsFrame = Static<typeof SubagentsFrame>;
 export type CommandRow = Static<typeof CommandRow>;
 export type ServerFrame = Static<typeof ServerFrameSchema>;
 export type SessionSummary = Static<typeof SessionSummary>;

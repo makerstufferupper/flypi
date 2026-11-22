@@ -427,10 +427,15 @@ export interface SubagentsSnapshot {
 
 export interface FleetStoreOptions {
 	/**
-	 * Called after anything a snapshot would show changed — a row or the availability. It takes nothing:
-	 * the reader re-reads `snapshot()`, which is the value the frame will carry, so a snapshot handed over
-	 * here would be a second copy of something the caller can already take (and T46.4.5's coalescer and
-	 * T46.4.6's redaction both hang off that one reader).
+	 * Called when there is something a snapshot would show that no reader has been shown yet — a row or the
+	 * availability. It takes nothing: the reader re-reads `snapshot()`, which is the value the frame will
+	 * carry, so a snapshot handed over here would be a second copy of something the caller can already take
+	 * (and T46.4.6's redaction hangs off that one reader).
+	 *
+	 * *When* it fires is the coalescer's business, not the caller's: a changed row waits out one `COALESCE_MS`
+	 * window, so a burst of `:usage` folds into the single frame that carries the last state, while an
+	 * availability that just resolved pushes at once (`schedulePush`'s note says why the two are not one rule).
+	 * A caller wiring this to a socket should assume "soon", never "now".
 	 */
 	push(): void;
 	/**
@@ -456,9 +461,10 @@ export interface FleetStore {
 	/** Reopen the availability question — `unknown` with a fresh window, the fleet itself untouched. */
 	rearm(): void;
 	/**
-	 * Stop the availability timer. `closeFleet` calls it, and after that the store is nobody's route: a
-	 * handle still held in a caller's closure pushes into a conversation that no longer exists, so `apply`
-	 * and `rearm` do nothing once closed. `snapshot` keeps answering, with the state close left behind.
+	 * Stop the availability timer and the push window. `closeFleet` calls it, and after that the store is
+	 * nobody's route: a handle still held in a caller's closure pushes into a conversation that no longer
+	 * exists, so `apply` and `rearm` do nothing once closed. `snapshot` keeps answering, with the state close
+	 * left behind.
 	 */
 	close(): void;
 }
@@ -471,11 +477,32 @@ export interface FleetStore {
  */
 const AVAILABILITY_TIMEOUT_MS = 5_000;
 
+/**
+ * How long a changed row waits before the push goes out, and so the ceiling on how often one conversation
+ * pushes at all (decision 8). `subagents:usage` is emitted once per assistant message per agent
+ * (`$SA/src/index.ts:603-617`, whose own comment says it is "deliberately ungated by `reportUsage`"), so a
+ * sixteen-agent fan-out is a whole fleet snapshot on the wire every 200 ms otherwise.
+ *
+ * Trailing, and **fixed** rather than restarted by each arriving event: a debounce never expires on a busy
+ * fleet, and a panel that never updates is not a throttle. The frame carries a full snapshot, so the one
+ * frame an open window collects says everything the folded ones would have.
+ */
+const COALESCE_MS = 250;
+
 function createFleetStore(options: FleetStoreOptions): FleetStore {
 	const clock = options.now ?? Date.now;
 	let rows: Record<string, FleetRow> = {};
 	let availability: FleetAvailability = "unknown";
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	/**
+	 * The coalescing window (decision 8): armed by the first event that changed a row, left to expire on its
+	 * own from there, cleared by `close()`.
+	 *
+	 * Deliberately not the availability timer below. That one answers "is pi-subagents here at all", this one
+	 * "how often does a page re-render", and folding them together would make a `:ready` wait behind a fleet
+	 * that happens to be talking — the wrong answer, delayed for no reason.
+	 */
+	let pushTimer: ReturnType<typeof setTimeout> | undefined;
 	/**
 	 * Whether `close()` has run. The caller that closed the store can still hold this object — the
 	 * conversation's dispose latch reaches `closeFleet` beside the reload path's `rearm()` — and a store
@@ -501,11 +528,27 @@ function createFleetStore(options: FleetStoreOptions): FleetStore {
 			}, AVAILABILITY_TIMEOUT_MS);
 			timer.unref();
 		}
+		// Pushed at once rather than through `schedulePush`: the fire hose that window exists for is `:usage`,
+		// and availability is one question answered twice a conversation at most. The cost is one frame nobody
+		// needed — a `:ready` inside an open window pushes those rows early too, and the window still fires —
+		// which is cheaper than the state that would notice, and a page that re-renders early lost nothing.
 		if (changed) options.push();
 	};
 	// Arms the first window. Nothing has changed, so nothing pushes: whoever opened this store has the
 	// snapshot and no listener is attached to it yet.
 	setAvailability("unknown");
+	/**
+	 * Arm the push window, unless one is already open — an open window is left to expire rather than pushed
+	 * along, which is what keeps a busy fleet reporting every `COALESCE_MS` instead of never.
+	 */
+	const schedulePush = () => {
+		if (pushTimer !== undefined) return;
+		pushTimer = setTimeout(() => {
+			pushTimer = undefined;
+			options.push();
+		}, COALESCE_MS);
+		pushTimer.unref();
+	};
 	return {
 		snapshot: () => ({ availability, agents: rows }),
 		apply(channel, data) {
@@ -523,10 +566,11 @@ function createFleetStore(options: FleetStoreOptions): FleetStore {
 			const next = reduceFleet(rows, channel, data, clock());
 			// The identity decision 1 wrote into the reducer is the whole no-op test: it kept the object
 			// it was given, so there is nothing here a reader has not already been shown. `:disposed`,
-			// `:compacted` and every unknown channel land here too — the reducer says so by returning.
+			// `:compacted` and every unknown channel land here too — the reducer says so by returning. It is
+			// also what keeps a no-op from arming the push window at all: no window armed, no frame sent.
 			if (next === rows) return;
 			rows = next;
-			options.push();
+			schedulePush();
 		},
 		// `session-registry.ts`'s reload re-binds the extensions, which re-emits `session_start` and so
 		// re-arrives at `:ready` (decision 7). Until then the honest answer is `unknown` again, and a
@@ -539,6 +583,10 @@ function createFleetStore(options: FleetStoreOptions): FleetStore {
 			closed = true;
 			if (timer !== undefined) clearTimeout(timer);
 			timer = undefined;
+			// The window a changed row armed goes with the route: after close there is no conversation left to
+			// push a fleet at, and the rows it was carrying stay readable off `snapshot()`.
+			if (pushTimer !== undefined) clearTimeout(pushTimer);
+			pushTimer = undefined;
 		},
 	};
 }

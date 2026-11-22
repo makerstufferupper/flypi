@@ -1,9 +1,15 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { type FleetRow, reduceFleet } from "../../src/agent/fleet.ts";
 import {
 	checkServerFrame,
 	encodeFrame,
+	FleetRowSchema,
 	parseClientCommand,
 	PROTOCOL_VERSION,
+	SubagentsFrame,
+	SubagentsSnapshot,
 	type ClientCommand,
 	type EventFrame,
 } from "../../src/server/protocol.ts";
@@ -354,5 +360,200 @@ describe("protocol: server frames are checked before they are sent", () => {
 		expect(checkServerFrame({ type: "event", conversationId: "c1", seq: 1 }).ok).toBe(false);
 		expect(checkServerFrame({ type: "whatever" }).ok).toBe(false);
 		expect(checkServerFrame(null).ok).toBe(false);
+	});
+});
+
+/**
+ * The fleet push frame (T46.4.4, `.scratch/plans/t46-4-plan.md` decisions 8 and 11): one conversation's
+ * subagents, pushed when they change. It is `ExtensionUiFrame`'s sibling on the unseq'd channel — not a pi
+ * event, so no `seq`, nothing in the `EventLog`, nothing replayed; a page that was not attached re-snapshots
+ * (`src/server/index.ts:239-240`).
+ *
+ * No table row here: the table at the top of this file is client commands and this frame adds none, and
+ * server frames have no table at all — they are accept/reject pairs, the pattern above.
+ */
+describe("protocol: the subagents push frame", () => {
+	/** The recorded spawn, in the only four fields a row the reducer mints always has. */
+	const row = { id: "1cccd36f-2429-475", type: "general-purpose", description: "read SPIKE.md", status: "running", depth: 1 };
+	/**
+	 * The same row with every field it can ever carry filled at once — a shape no one run produces (a row is
+	 * not `running` and `completedAt` together, a workflow member has no `parentAgentId`), but the only way
+	 * one `checkServerFrame` call walks every field of the schema. `usage` is pi's own `Usage` kept verbatim.
+	 */
+	const full = {
+		...row,
+		status: "completed",
+		depth: 2,
+		parentAgentId: "1cccd36f-2429-475",
+		workflowId: "wf-7",
+		model: "lmstudio/qwen3",
+		thinking: "high",
+		requestedThinking: "max",
+		handle: "@scout",
+		alias: "scout-2",
+		sessionFile: "/h/.flypi/agent/sessions/subagent-1.jsonl",
+		usage: { input: 5_100, output: 240, cacheRead: 0, totalTokens: 5_340, cost: { input: 0, output: 0, total: 0 } },
+		startedAt: 1_764_000_000_000,
+		completedAt: 1_764_000_012_000,
+		durationMs: 12_000,
+		toolUses: 6,
+		result: "SPIKE.md names three files",
+		error: "aborted by the user",
+		steeredAt: 1_764_000_005_000,
+		isBackground: true,
+	};
+	const frame = { type: "subagents", conversationId: "fleet-1", availability: "available", agents: { [row.id]: row, [full.id]: full } };
+
+	it("accepts an empty fleet and a whole one, and every availability", () => {
+		// A conversation whose extension has not answered yet, with no agent on it: both halves are present,
+		// one of them empty, and the page has to be able to render that rather than guess.
+		expect(checkServerFrame({ type: "subagents", conversationId: "fleet-1", availability: "unknown", agents: {} }).ok).toBe(true);
+		expect(checkServerFrame(frame).ok, JSON.stringify(frame)).toBe(true);
+		for (const availability of ["unknown", "available", "unavailable"]) {
+			expect(checkServerFrame({ ...frame, availability }).ok, availability).toBe(true);
+		}
+	});
+
+	it("refuses a frame that does not say the whole fleet of one conversation", () => {
+		for (const bad of [
+			{ type: "subagents", conversationId: "fleet-1", availability: "available" },
+			{ type: "subagents", conversationId: "fleet-1", agents: {} },
+			{ type: "subagents", availability: "available", agents: {} },
+			// The conversation is the whole routing of this frame — the fleet is per conversation, the only
+			// per-conversation thing on this socket — and an empty id routes nowhere.
+			{ ...frame, conversationId: "" },
+			{ ...frame, availability: "maybe" },
+			// `agents` is keyed by agent id, not a list: the page keys its rows by the same id the events used.
+			{ ...frame, agents: [row] },
+			{ ...frame, agents: "1cccd36f-2429-475" },
+			{ ...frame, agents: { [row.id]: "1cccd36f-2429-475" } },
+		]) {
+			expect(checkServerFrame(bad).ok, JSON.stringify(bad)).toBe(false);
+		}
+	});
+
+	it("refuses a row that is not the row the reducer writes", () => {
+		for (const agents of [
+			// The five fields `blankRow` always writes: a row missing one came from somewhere else.
+			{ [row.id]: { type: "general-purpose", description: "", status: "running", depth: 1 } },
+			{ [row.id]: { id: row.id, description: "", status: "running", depth: 1 } },
+			{ [row.id]: { id: row.id, type: "general-purpose", description: "", depth: 1 } },
+			// A status outside the six the row can hold — `queued` is the extension's live status that no event
+			// ever carries, and `interrupted` is flypi's own word for a reconstructed entry that settled neither.
+			{ [row.id]: { ...row, status: "queued" } },
+			{ [row.id]: { ...row, depth: "1" } },
+			{ [row.id]: { ...row, isBackground: "yes" } },
+			{ [row.id]: { ...row, startedAt: "1764000000000" } },
+			// Decision 2: `outputFile` is on no event payload and on no persisted entry, so a declared field
+			// would read `undefined` after every reload and the page could never tell "no file" from "lost". It
+			// is off the row by that decision, and the wire refuses to be where it quietly comes back.
+			{ [row.id]: { ...row, outputFile: "/tmp/subagent-out.md" } },
+		]) {
+			expect(checkServerFrame({ ...frame, agents }).ok, JSON.stringify(agents)).toBe(false);
+		}
+	});
+
+	// `ExtensionUiFrame` is seqless by *absence*, and an absence is not a constraint: a typebox object with no
+	// `additionalProperties` option accepts any extra key, so a `seq` would ride in unnoticed onto a channel
+	// that has no log to dedupe it against and no replay that could answer for it (`src/server/index.ts:239-240`).
+	// This frame declares `additionalProperties: false` for this one reason, and this is the assertion that
+	// says so — the schema cannot grow a `seq` by accident while these rows stay green.
+	it("is seqless, and refuses a frame that grew a seq", () => {
+		expect(checkServerFrame(frame).ok).toBe(true);
+		expect(checkServerFrame({ ...frame, seq: 3 }).ok).toBe(false);
+		// And it is not a seq'd `event` frame with a new name on it, either.
+		expect(checkServerFrame({ ...frame, seq: 3, event: {} }).ok).toBe(false);
+	});
+
+	// The plan's R11, and the assertion a reviewer looks for: this frame and the `subagents` **field** the
+	// snapshot answer carries (`SubagentsSnapshot` above, the `subagents` resource in T46.4.5) are both named
+	// `subagents`. They are told apart by `ResultFrame.type === "result"` versus `type: "subagents"`, and by
+	// nothing else, so the field name is not what a client may switch on.
+	it("is told apart from a result frame by its type, not by the word subagents", () => {
+		// The push: the fleet spelled out flat on a frame whose `type` is `subagents`.
+		expect(checkServerFrame(frame).ok).toBe(true);
+		// A `result` frame carries none of these fields flat, whatever the fleet is called on the way: it needs
+		// the `requestId` it answers, and this carries a fleet rather than an ack.
+		expect(checkServerFrame({ ...frame, type: "result" }).ok).toBe(false);
+		// And the push frame refuses the two things that belong to the *answer* instead of the push: a
+		// `requestId`, and the snapshot wrapped in its own `subagents` name. Both refusals are the frame's own —
+		// it is `additionalProperties: false`, which is the same option that keeps a `seq` out. A `result` frame
+		// is open, so nothing about the push can be read off what a `result` happens to accept.
+		expect(checkServerFrame({ ...frame, requestId: "r25" }).ok).toBe(false);
+		expect(checkServerFrame({ type: "subagents", conversationId: "fleet-1", subagents: { availability: frame.availability, agents: frame.agents } }).ok).toBe(false);
+	});
+});
+
+/**
+ * `FleetRow` (`src/agent/fleet.ts`) and `FleetRowSchema` (`src/server/protocol.ts`) are two hand-maintained
+ * definitions of one shape, and this is the pin that keeps them one shape. Nothing else checks it:
+ * `fleet.ts` must not import from `src/server/*` — it is the pure half, tested without a server — so nothing
+ * is generated between the two, and outgoing frames are never validated (`send` only encodes,
+ * `src/server/index.ts:201`, and `src/server/index.ts` holds no `Value.*` call at all). That is the same
+ * exposure T46.3 wrote down at `tests/server/resources-server.test.ts:442`, where the note names the cheap
+ * fix as exactly this pair of rows.
+ *
+ * Both directions, each caught the way it can be. **The type's keys** are checked by `tsc`, not by
+ * `Object.keys`: the literal below is annotated `Record<keyof FleetRow, true>`, so a field added to the
+ * interface and not to the literal — or a field the literal names that the interface dropped — is a compile
+ * error. That covers the blind spot T46.3's note calls out ("`tsc`'s excess-property check only refuses keys
+ * the fixture sets that the type lacks — it never asks the fixture to set a key the type has"), because
+ * `Record` requires every key. **The schema's keys** are a runtime read: `properties` is data no compiler
+ * compares to an interface. And **the rows the reducer actually wrote**, off the recorded fixtures, have to
+ * validate — the two above can only agree about a shape somebody produces if this says so too.
+ */
+describe("protocol: FleetRow and FleetRowSchema are one shape", () => {
+	/** The clock the reducer stamps with; the fixtures carry no timestamps of their own. */
+	const NOW = 1_764_000_000_000;
+	/** The recorded events, byte for byte as `tests/agent/fleet.test.ts` reads them. */
+	const fixture = JSON.parse(readFileSync(join(import.meta.dirname, "..", "fixtures", "subagents", "events.json"), "utf8")) as {
+		backgroundAgent: { channel: string; data: Record<string, unknown> }[];
+		usageOnlyChildren: { channel: string; data: Record<string, unknown> }[];
+	};
+
+	/** Compile-time exhaustiveness: drop a key from `FleetRow` or add one to it, and `npm run typecheck` fails here. */
+	const fleetRowKeys: Record<keyof FleetRow, true> = {
+		id: true,
+		type: true,
+		description: true,
+		status: true,
+		depth: true,
+		parentAgentId: true,
+		workflowId: true,
+		model: true,
+		thinking: true,
+		requestedThinking: true,
+		handle: true,
+		alias: true,
+		sessionFile: true,
+		usage: true,
+		startedAt: true,
+		completedAt: true,
+		durationMs: true,
+		toolUses: true,
+		result: true,
+		error: true,
+		steeredAt: true,
+		isBackground: true,
+	};
+
+	it("declares exactly the keys FleetRow has, and no more", () => {
+		expect(Object.keys(FleetRowSchema.properties).sort()).toEqual(Object.keys(fleetRowKeys).sort());
+		// The snapshot is the two fields the frame carries flat, and the frame is those two plus a `type` and
+		// the conversation it routes to. Read together: the snapshot answer and the push say the same thing.
+		expect(Object.keys(SubagentsSnapshot.properties).sort()).toEqual(["agents", "availability"]);
+		expect(Object.keys(SubagentsFrame.properties).sort()).toEqual(["agents", "availability", "conversationId", "type"]);
+	});
+
+	it("accepts the fleet the recorded events actually produce", () => {
+		let rows: Record<string, FleetRow> = {};
+		for (const event of [...fixture.backgroundAgent, ...fixture.usageOnlyChildren]) rows = reduceFleet(rows, event.channel, event.data, NOW);
+		// The recorded spawn and the two children that reached that run's bus in `:usage` alone.
+		expect(Object.keys(rows)).toHaveLength(3);
+		// Each row on its own, so a failure names the row rather than the whole fleet.
+		for (const [id, single] of Object.entries(rows)) {
+			expect(checkServerFrame({ type: "subagents", conversationId: "fleet-1", availability: "available", agents: { [id]: single } }).ok, id).toBe(true);
+		}
+		expect(checkServerFrame({ type: "subagents", conversationId: "fleet-1", availability: "available", agents: rows }).ok).toBe(true);
 	});
 });
