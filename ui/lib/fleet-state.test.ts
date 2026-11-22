@@ -1,8 +1,8 @@
 /**
- * Which chat a fleet snapshot lands on (T46.5.1).
+ * Which chat a fleet snapshot lands on, and when the page asks for one (T46.5.1, T46.5.4).
  *
  * No component here, because the question is not what the page renders: it is which `Chat` the frame is
- * written to. The snapshot carries no conversation id (`src/server/protocol.ts:585`), so the request id is
+ * written to, and which edge puts a read on the wire. The snapshot carries no conversation id (`src/server/protocol.ts:585`), so the request id is
  * the only thing that can route a late reply to the chat that asked instead of the one on screen — and the
  * push frame carries a conversation id, which must find a chat or be dropped.
  *
@@ -10,8 +10,9 @@
  * every other UI test shares, and it stays untouched.
  */
 import { describe, expect, it } from "vitest";
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { FlypiAppState } from "./app-state.svelte.ts";
-import type { ClientCommand, FleetRow, ServerFrame } from "../../src/server/protocol.ts";
+import type { ClientCommand, FleetRow, ServerFrame, SubagentsSnapshot } from "../../src/server/protocol.ts";
 import type { Transport } from "./client.ts";
 
 type Signal = ServerFrame | { type: "connected" } | { type: "disconnected" };
@@ -41,6 +42,18 @@ const fleetReads = (transport: FakeTransport): SubagentsRead[] =>
 
 const sent = (transport: FakeTransport, type: string): ClientCommand[] =>
 	transport.sent.filter((command) => command.type === type);
+
+/** Commands of one type, with that command's own fields readable (no cast at each call site). */
+const sentOf = <T extends ClientCommand["type"]>(transport: FakeTransport, type: T): Extract<ClientCommand, { type: T }>[] =>
+	transport.sent.filter((command): command is Extract<ClientCommand, { type: T }> => command.type === type);
+
+/** The conversations the page told the server to follow (`resume`) or let go (`unsubscribe`), in order. */
+const edges = (transport: FakeTransport, type: "resume" | "unsubscribe"): string[] =>
+	sentOf(transport, type).map((command) => command.conversationId);
+
+/** Which conversations each fleet read asked about, in the order they went out. */
+const readConversations = (transport: FakeTransport): (string | undefined)[] =>
+	fleetReads(transport).map((command) => command.conversationId);
 
 /** Let a command's own reply land: `deleteSession` removes its chat in a continuation of that promise. */
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -179,5 +192,144 @@ describe("the fleet snapshot and its push frame", () => {
 		expect(added[0]!.conversationId).toBe("c1");
 		expect(added[0]!.conversationId).not.toBe(app.activeChatId);
 		expect(added[0]!.requestId).toBeTruthy();
+	});
+});
+
+/**
+ * When the page asks for a fleet (T46.5.4). T46.4 measured it live: `resume` has **no** `result` ack and
+ * there is no "replay finished" frame, so the snapshot has to be taken as the conversation attaches and can
+ * never be held waiting for a frame. Hence the two halves:
+ *
+ * - the read rides the **attach edge** — one per attach, for the conversation that attached; not one per
+ *   `#syncSubscriptions` pass, per turn event, or per conversation the page merely holds (R3: a page with
+ *   20 chats must not poll 20 fleet reads);
+ * - nothing waits for, or depends on, an ack — a result frame that says nothing about the fleet leaves the
+ *   rows alone, and a conversation that pushes **zero** frames still shows its rows, because the read is
+ *   what fills it.
+ */
+describe("the fleet is read on attach and never on an ack", () => {
+	it("asks exactly once for the conversation a switch attached", () => {
+		const { app, transport } = openTwo();
+		const before = fleetReads(transport).length;
+
+		app.openSession(app.chats[0]!.sessionPath!);
+
+		const added = fleetReads(transport).slice(before);
+		expect(added.length).toBe(1);
+		expect(added[0]!.conversationId).toBe("c1");
+		expect(added[0]!.requestId).toBeTruthy();
+		// The read rides the same edge as the `resume`: the last thing the page attached to, and the last thing
+		// it asked about. `openSession` also refetches the chat's debug snapshot — another lane, not a second
+		// read of this one.
+		expect(edges(transport, "resume").at(-1)).toBe("c1");
+		expect(readConversations(transport)).toEqual(["c1", "c2", "c1"]);
+	});
+
+	// The edge is the *change* of attachment, so a second look at a conversation that never left cannot re-read.
+	it("does not read a conversation it is already attached to", () => {
+		const { app, transport } = openTwo();
+		app.openSession(app.chats[0]!.sessionPath!);
+		const before = fleetReads(transport).length;
+
+		// The same sidebar row clicked again: `openSession` reuses the chat, makes it active and refetches its
+		// debug snapshot. Nothing detached, so nothing re-attaches, so nothing re-reads.
+		app.openSession(app.chats[0]!.sessionPath!);
+		expect(fleetReads(transport).length).toBe(before);
+		expect(readConversations(transport)).toEqual(["c1", "c2", "c1"]);
+	});
+
+	// `agent_start` and `agent_settled` both run `#syncSubscriptions` (which chats need a live subscription).
+	// If the read hung off that pass instead of off the attach, a long turn would poll its own fleet.
+	it("is not re-read by the events of a turn it is already watching", () => {
+		const { app, transport } = openTwo();
+		let seq = 0;
+		const turn = (conversationId: string, event: AgentSessionEvent) =>
+			transport.emit({ type: "event", conversationId, seq: ++seq, event });
+
+		// Two whole turns on the conversation on screen, which is watched from the moment it was adopted.
+		turn("c2", { type: "agent_start" } as AgentSessionEvent);
+		turn("c2", { type: "agent_settled" } as AgentSessionEvent);
+		turn("c2", { type: "agent_start" } as AgentSessionEvent);
+		turn("c2", { type: "agent_settled" } as AgentSessionEvent);
+
+		expect(readConversations(transport)).toEqual(["c1", "c2"]); // the two adopts, and nothing since
+		expect(edges(transport, "resume")).toEqual(["c1", "c2"]); // nor did it re-attach to get them
+	});
+
+	// The other half of the same edge: a background turn makes its conversation worth watching again, and that
+	// attach reads it too — with no help from the sidebar.
+	it("reads once when a background turn brings a conversation back", () => {
+		const { app, transport } = openTwo();
+		const before = fleetReads(transport).length;
+
+		transport.emit({ type: "event", conversationId: "c1", seq: 1, event: { type: "agent_start" } as AgentSessionEvent });
+		expect(app.chats[0]!.transcript.running).toBe(true);
+		expect(readConversations(transport).slice(before)).toEqual(["c1"]);
+
+		// The turn settles and the conversation is let go again — settling is not a reason to ask a second time.
+		transport.emit({ type: "event", conversationId: "c1", seq: 2, event: { type: "agent_settled" } as AgentSessionEvent });
+		expect(readConversations(transport)).toEqual(["c1", "c2", "c1"]);
+		expect(edges(transport, "unsubscribe")).toEqual(["c1", "c1"]);
+	});
+
+	it("leaves a held fleet alone on a result frame that answers nothing about it", () => {
+		const { app, transport } = openTwo();
+		const held: SubagentsSnapshot = { availability: "available", agents: { a1: agent(), b2: agent({ id: "b2", status: "completed" }) } };
+		transport.emit({ type: "result", requestId: fleetReads(transport).at(-1)!.requestId!, subagents: held });
+		expect(app.chats[1]!.fleet).toEqual(held); // control: the read answered and the rows are held
+
+		// Why there is nothing to wait for: the page asks for a replay without a request id at all
+		// (`#syncSubscriptions` sends `resume` with `send`, not `request`), so no result frame can be its ack.
+		expect(sentOf(transport, "resume").at(-1)!.requestId).toBeUndefined();
+
+		// Two frames that name this conversation and say nothing about its fleet: the ack `resume` does not
+		// send, and the reply to another of its reads (the debug snapshot `openSession` refetched).
+		transport.emit({ type: "result", requestId: "ack-for-resume", conversationId: "c2" });
+		transport.emit({ type: "result", requestId: sentOf(transport, "debug").at(-1)!.requestId!, conversationId: "c2" });
+
+		expect(app.chats[1]!.fleet).toEqual(held);
+		expect(app.chats[1]!.fleet!.agents.a1?.status).toBe("running");
+		expect(app.chats[1]!.fleet!.agents.b2?.status).toBe("completed");
+	});
+
+	it("re-reads a conversation it let go and picked up again", () => {
+		const { app, transport } = openTwo();
+		// `openTwo` ends with c1 let go: it is neither on screen nor running, so its subscription is gone.
+		expect(edges(transport, "unsubscribe")).toEqual(["c1"]);
+
+		app.openSession("/tmp/a.jsonl"); // back to c1
+		app.openSession("/tmp/b.jsonl"); // and away again
+		app.openSession("/tmp/a.jsonl"); // and back a second time
+
+		// Each attach asked again, in step with the `resume`: no "read once per page" latch. The rows a chat
+		// holds after a detach are as old as the last time that conversation was on screen.
+		expect(readConversations(transport)).toEqual(["c1", "c2", "c1", "c2", "c1"]);
+		expect(edges(transport, "resume")).toEqual(["c1", "c2", "c1", "c2", "c1"]);
+		expect(edges(transport, "unsubscribe")).toEqual(["c1", "c2", "c1", "c2"]);
+	});
+
+	it("shows a fleet for a conversation that never pushed a frame", () => {
+		const transport = new FakeTransport();
+		const app = new FlypiAppState(transport);
+		app.watch();
+		transport.emit({ type: "connected" });
+		const opened = sentOf(transport, "newSession").at(-1)!;
+		transport.emit({ type: "result", requestId: opened.requestId!, conversationId: "c1", sessionPath: "/tmp/a.jsonl" });
+
+		// The attach asked, and it is all this conversation ever gives the page: `subagents` is seqless and
+		// lives in no event log, so a page that was not attached when a row started receives no frame for it
+		// (`src/server/protocol.ts:1196-1199`). No push is emitted here, ever.
+		const reads = fleetReads(transport);
+		expect(reads.length).toBe(1);
+		expect(reads[0]!.conversationId).toBe("c1");
+		transport.emit({ type: "result", requestId: reads[0]!.requestId!, subagents: { availability: "available", agents: { a1: agent() } } });
+		expect(app.fleet?.agents.a1?.status).toBe("running");
+
+		// And letting it go keeps them: detached, this conversation receives nothing at all, so clearing on
+		// the unsubscribe would empty a section the read filled. Coming back re-reads (the case above).
+		transport.emit({ type: "result", requestId: "r2", conversationId: "c2", sessionPath: "/tmp/b.jsonl" });
+		expect(edges(transport, "unsubscribe")).toEqual(["c1"]);
+		expect(app.fleet).toBeUndefined(); // c2 is on screen now, and it has asked for nothing of its own
+		expect(app.chats[0]!.fleet?.agents.a1?.status).toBe("running");
 	});
 });
