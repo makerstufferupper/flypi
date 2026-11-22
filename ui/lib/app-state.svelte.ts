@@ -362,6 +362,7 @@ export class FlypiAppState {
 		chat.measuredOn = answer?.model ?? null;
 		chat.modelInUse = null;
 		chat.debug = undefined;
+		chat.fleet = undefined;
 		chat.interruptedAt = undefined;
 		chat.extensionNotes = [];
 		chat.extensionDialog = undefined;
@@ -965,7 +966,9 @@ export class FlypiAppState {
 					// you left apart from the one on screen. `requestId` is required on a result frame.
 					const askedFor = this.#fleetTargets.get(frame.requestId);
 					this.#fleetTargets.delete(frame.requestId);
-					const chat = this.chats.find((candidate) => candidate.id === askedFor) ?? (frame.conversationId ? this.chats.find((candidate) => candidate.conversationId === frame.conversationId) : undefined) ?? this.#activeChat();
+					const chat = this.chats.find((candidate) => candidate.id === askedFor);
+					// And nowhere when its chat is gone: `deleteSession` can remove a chat while its read is in
+					// flight, and a reply addressed to that chat is not the one on screen's.
 					if (chat) chat.fleet = frame.subagents;
 				}
 				if (frame.scheduler) this.scheduler = frame.scheduler;

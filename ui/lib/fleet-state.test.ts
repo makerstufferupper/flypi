@@ -39,6 +39,12 @@ type SubagentsRead = Extract<ClientCommand, { type: "subagents" }>;
 const fleetReads = (transport: FakeTransport): SubagentsRead[] =>
 	transport.sent.filter((command): command is SubagentsRead => command.type === "subagents");
 
+const sent = (transport: FakeTransport, type: string): ClientCommand[] =>
+	transport.sent.filter((command) => command.type === type);
+
+/** Let a command's own reply land: `deleteSession` removes its chat in a continuation of that promise. */
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 const agent = (over: Partial<FleetRow> = {}): FleetRow => ({
 	id: "a1",
 	type: "general-purpose",
@@ -97,6 +103,65 @@ describe("the fleet snapshot and its push frame", () => {
 		// The other chat gains nothing that was not its own, and the projection is the chat on screen.
 		expect(app.chats[0]!.fleet).toBeUndefined();
 		expect(app.fleet?.agents.a1?.type).toBe("general-purpose");
+	});
+
+	// What `app.fleet` holds is the interface T46.5.2's view module reads. Either path could write the wrong
+	// object and still typecheck — a push frame assigned whole (`chat.fleet = frame`) carries the frame's own
+	// `conversationId` alongside the snapshot's two fields — so the shape is pinned here, for both of them.
+	it("holds exactly the two fields of a snapshot, whichever path wrote it", () => {
+		const { app, transport } = openTwo();
+		const rows = { a1: agent(), b2: agent({ id: "b2", status: "completed" }) };
+		// The snapshot answer to the read the attach made, for the chat on screen.
+		transport.emit({ type: "result", requestId: fleetReads(transport).at(-1)!.requestId!, subagents: { availability: "available", agents: rows } });
+		expect(app.fleet).toEqual({ availability: "available", agents: rows });
+		expect(Object.keys(app.fleet!)).toEqual(["availability", "agents"]);
+		expect(Object.keys(app.fleet!.agents)).toEqual(["a1", "b2"]); // keyed by agent id, as the events keyed them
+
+		// The push frame, which spells the same two fields out flat on the wire.
+		const stopped = agent({ id: "c3", status: "stopped" });
+		transport.emit({ type: "subagents", conversationId: "c2", availability: "unavailable", agents: { c3: stopped } });
+		expect(app.fleet).toEqual({ availability: "unavailable", agents: { c3: stopped } });
+		expect(Object.keys(app.fleet!)).toEqual(["availability", "agents"]);
+		expect(Object.keys(app.fleet!.agents)).toEqual(["c3"]);
+	});
+
+	// A restart forgets the conversation, and the chat that held it is reopened on its own file (§T46.3).
+	// Everything bound to the forgotten conversation is rebuilt there — its transcript, its debug snapshot,
+	// its notes — and its fleet belongs to that list: the rows describe agents that no conversation answers
+	// for any more, and a fleet read that fails afterwards would leave them on screen indefinitely.
+	it("drops the forgotten conversation's fleet when the chat is rebound", () => {
+		const { app, transport } = openTwo();
+		const rebound = app.chats[0]!;
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: { a1: agent() } });
+		expect(rebound.fleet?.agents.a1?.status).toBe("running"); // control: the rows are there before the rebind
+
+		transport.emit({ type: "error", message: "unknown conversation c1", code: "unknownConversation", conversationId: "c1" });
+		const reopened = sent(transport, "switchSession").at(-1) as { requestId: string; sessionPath: string };
+		expect(reopened.sessionPath).toBe("/tmp/a.jsonl");
+		// The same file answered by a conversation of its own, so the chat is rebuilt rather than replaced.
+		transport.emit({ type: "result", requestId: reopened.requestId, conversationId: "c9", sessionPath: "/tmp/a.jsonl" });
+
+		expect(rebound.conversationId).toBe("c9"); // control: the rebind happened
+		expect(rebound.fleet).toBeUndefined();
+	});
+
+	// The other direction: the chat is gone while its read is still in flight. The reply names only the
+	// request (`src/server/index.ts:302`), so once its chat is off the page there is nothing left to write
+	// to — and the chat on screen must not become the substitute for one the user deleted.
+	it("does not write a fleet reply whose chat was deleted onto the chat on screen", async () => {
+		const { app, transport } = openTwo();
+		const gone = app.chats[0]!;
+		app.loadFleet(gone);
+		const requestId = fleetReads(transport).at(-1)!.requestId!;
+
+		app.deleteSession("/tmp/a.jsonl");
+		transport.emit({ type: "result", requestId: (sent(transport, "deleteSession").at(-1) as { requestId: string }).requestId });
+		await settled();
+		expect(app.chats).toHaveLength(1); // control: the delete landed, and the read is still unanswered
+
+		transport.emit({ type: "result", requestId, subagents: { availability: "available", agents: { a1: agent() } } });
+		for (const chat of app.chats) expect(chat.fleet).toBeUndefined();
+		expect(app.fleet).toBeUndefined();
 	});
 
 	it("asks for a conversation's fleet when that conversation attaches", () => {
