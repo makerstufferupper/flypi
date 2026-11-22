@@ -6,11 +6,12 @@
  * **atomically in one frame**, so the render order has to come from `startedAt` and never from key or
  * arrival order; and a nested child can land **5.9 s** after its parent, so a row whose parent is absent
  * has to render at top level instead of vanishing. The third reason this is a module rather than markup is
- * the `ui/**` branch floor — the row text is composed here, where a test can reach it without rendering
+ * the `ui/**` branch floor — the row text and the group's line are composed here, where a test can reach
+ * them without rendering
  * (`ui/ActivityPanel.svelte`'s own comment on interpolated multi-branch text says the same).
  */
 import { describe, expect, it } from "vitest";
-import { fleetGroups, fleetRowText, type FleetNode } from "./fleet-view.ts";
+import { fleetGroups, fleetNodeKey, fleetRowText, workflowLine, type FleetNode } from "./fleet-view.ts";
 import type { FleetRow, SubagentsSnapshot } from "../../src/server/protocol.ts";
 
 const noControl = "a nested or workflow agent cannot be steered or stopped by the host";
@@ -33,6 +34,13 @@ const labels = (nodes: FleetNode[]): string[] => nodes.map(label);
 
 type AgentNode = Extract<FleetNode, { kind: "agent" }>;
 type WorkflowNode = Extract<FleetNode, { kind: "workflow" }>;
+
+/** A cycle the wire could hand the page: every member's parent is another member. */
+const cycle = {
+	a: row({ id: "a", parentAgentId: "b", depth: 2, startedAt: 2 }),
+	b: row({ id: "b", parentAgentId: "c", depth: 2, startedAt: 3 }),
+	c: row({ id: "c", parentAgentId: "a", depth: 2, startedAt: 4 }),
+};
 
 describe("fleetGroups", () => {
 	it("has nothing to show before a snapshot arrives", () => {
@@ -127,6 +135,25 @@ describe("fleetGroups", () => {
 		expect(labels(nodes)).toEqual(["workflow:wf"]);
 		expect((nodes[0] as WorkflowNode).rows.map((member) => member.id)).toEqual(["m1", "m2", "m3", "m4"]);
 	});
+
+	// `parentAgentId` is an unvalidated wire string (`src/server/protocol.ts:539`), so a cycle is constructible.
+	// Every node gets exactly one parent slot, so in a cycle every member's parent sits inside the cycle, no
+	// member reaches the top level, and the render walk is never handed the cycle at all — it is dropped whole.
+	// Pinned because the alternative failure mode is a browser hang, and because the "upgrade to a visited-set
+	// walk up the chain" that `fleetGroups`' shortcut comment names would change this answer on purpose.
+	it("drops a 2-cycle rather than walking it", () => {
+		expect(
+			fleetGroups(
+				snapshot({ a: row({ id: "a", parentAgentId: "b", depth: 2 }), b: row({ id: "b", parentAgentId: "a", depth: 2 }) }),
+			),
+		).toEqual([]);
+	});
+
+	it("drops a 3-cycle rather than walking it, and drops nobody else with it", () => {
+		expect(fleetGroups(snapshot(cycle))).toEqual([]);
+		// A root outside the cycle still renders, and the cycle still contributes nothing to it.
+		expect(labels(fleetGroups(snapshot({ ...cycle, p: row({ id: "p", startedAt: 1 }) })))).toEqual(["p"]);
+	});
 });
 
 describe("fleetRowText", () => {
@@ -183,5 +210,31 @@ describe("fleetRowText", () => {
 		expect(fleetRowText(row({ parentAgentId: "p", depth: 2 })).noControlReason).toBe(noControl);
 		// A workflow member runs at depth 1 and still answers to no host-side control: `handle` decides.
 		expect(fleetRowText(row({ workflowId: "wf", depth: 1 })).noControlReason).toBe(noControl);
+	});
+});
+
+describe("workflowLine", () => {
+	// The group's line is the only place the member count is spelled out, and the panel asserts it whole
+	// (`ui/fleet-panel.test.ts`): a plural that collapsed to always-`members` would say nothing on screen.
+	it("counts the members it collected, one or many", () => {
+		const group = (n: number): Extract<FleetNode, { kind: "workflow" }> => ({
+			kind: "workflow",
+			workflowId: "wf",
+			rows: Array.from({ length: n }, (_, i) => row({ id: `m${i}` })),
+		});
+		expect(workflowLine(group(1))).toBe("workflow wf · 1 member");
+		expect(workflowLine(group(2))).toBe("workflow wf · 2 members");
+	});
+});
+
+describe("fleetNodeKey", () => {
+	// The key the page keys a node by, so a frame that adds a row cannot rebuild it mid-read. An agent id and
+	// a workflow id come from different namespaces, so a group is prefixed rather than trusted to differ: a
+	// workflow whose id is `a` must not claim the row of the agent whose id is `a`.
+	it("keys an agent by its id and keeps a workflow group out of its slot", () => {
+		const nodes = fleetGroups(
+			snapshot({ m1: row({ id: "m1", workflowId: "a", startedAt: 1 }), a: row({ id: "a", startedAt: 2 }) }),
+		);
+		expect(nodes.map(fleetNodeKey)).toEqual(["wf:a", "a"]);
 	});
 });

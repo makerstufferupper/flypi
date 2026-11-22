@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { FlypiAppState } from "./lib/app-state.svelte.ts";
 	import { FollowNewest } from "./lib/follow.ts";
-	import { fleetGroups, fleetRowText, type FleetNode } from "./lib/fleet-view.ts";
+	import { fleetGroups, fleetNodeKey, fleetRowText, workflowLine, type FleetNode } from "./lib/fleet-view.ts";
 	import { formatCache, type RenderedMessage, type Transcript, type ToolCard } from "../src/shared/transcript.ts";
 	import { nextPhase, type GoalAction, type GoalPhase } from "../src/shared/goal-phase.ts";
 	import type { TaskItem, TaskStatus } from "../src/agent/goals.ts";
@@ -198,12 +198,6 @@
 	// `""` for "no snapshot yet", which is the fourth state and renders no section at all (decision 8).
 	const availability = $derived(app.fleet?.availability ?? "");
 
-	/** The workflow group's own line. Composed in one piece for the reason `peekLabel` gives: an
-	 *  interpolated multi-branch expression is what spends the `ui/**` branch floor. */
-	function workflowLine(group: { workflowId: string; rows: FleetRow[] }): string {
-		const n = group.rows.length;
-		return `workflow ${group.workflowId} · ${n} ${n === 1 ? "member" : "members"}`;
-	}
 </script>
 
 <!-- One row of the fleet: its name, what it has done, and — when the host cannot reach it — why. Nothing here
@@ -212,13 +206,17 @@
 	{@const text = fleetRowText(row)}
 	<li data-agent={row.id} data-kind={row.type} data-status={row.status}>
 		<span class="fleet-title">{text.title}</span>
+		<!-- The gap between the two spans is text, not styling: as `content:` in `ui/app.css` it went unseen by a
+		     screen reader and by a page without styles, which read `…plans the workrunning`. The `" · "` inside the
+		     meta has always been real text, so this one is too, hidden from the accessible name. -->
+		<span class="fleet-sep" aria-hidden="true"> · </span>
 		<span class="fleet-meta">{text.meta}</span>
 		{#if text.noControlReason}
 			<p class="fleet-nocontrol">{text.noControlReason}</p>
 		{/if}
 		{#if children.length}
 			<ul class="fleet-children">
-				{#each children as child}
+				{#each children as child (fleetNodeKey(child))}
 					{@render fleetNode(child)}
 				{/each}
 			</ul>
@@ -290,20 +288,26 @@
 			<h2>Subagents</h2>
 			{#if fleet.length}
 				<ul class="fleet" data-role="fleet">
-					{#each fleet as node}
+					<!-- Keyed on the node's own identity rather than its index: a later frame can sort a new row in
+					     front of an opened group (a nested child lands seconds after its parent), and by index that
+					     rebuilds the group's `<details>` and closes it under the operator. -->
+					{#each fleet as node (fleetNodeKey(node))}
 						{@render fleetNode(node)}
 					{/each}
 				</ul>
 			{:else}
+				<!-- shortcut: a cyclic parent graph lands here too — `fleetGroups` drops every member of a cycle, so a fleet that does have rows is told there are none; T46.5.4 or a later task can give that case its own arm. -->
 				<!-- What a fresh root shows on day one. There is no approval dialog in flypi: a tool named on
 			     the ask-before-use list is refused outright (`src/agent/permission-gate.ts:22-29`), and
 			     `ensureSubagentDefaults` seeds all four subagent tools onto it — so the line names the file
-			     that decides it and promises no prompt (decision 8a).
+			     that decides it and the lever that clears it (taking the name off that list), and promises no
+			     prompt (decision 8a).
 			     shortcut: `permission-gate.ts:26-29`'s own reason tells the model to have the user *add* the
 			     name, which is the opposite of `needsApproval`'s rule; this line follows the gate. -->
 				<p class="fleet-none" data-role="fleet-empty">
 					nothing yet — a tool named in permissions.askBeforeUse in .flypi/agent/settings.json is
-					refused, and a fresh root starts with all four subagent tools named there.
+					refused; removing the name from that list is what lets the tool run, and a fresh root
+					starts with all four subagent tools named there.
 				</p>
 			{/if}
 		</section>

@@ -3,7 +3,7 @@
  *
  * What is asserted here is the panel's half of the design, which is a rendering half and nothing else: the
  * order, the nesting, the workflow group and every string on a row come from `ui/lib/fleet-view.ts` and are
- * covered there. Four things are only answerable by mounting the page, so they live here.
+ * covered there. What follows is only answerable by mounting the page, so it lives here.
  *
  * - The section is driven by `app.fleet` — the **active chat's** snapshot — and by nothing else, so a frame
  *   has to arrive over the transport the way the server sends it.
@@ -14,6 +14,12 @@
  *   controls, and a DOM provably free of them is what stops .6 inheriting a half-built one (decision 6).
  * - The row's `sessionFile` — an absolute host path — never reaches the page (decision 7), and the closed
  *   sheet's peek line stays what it was (risk R4: it is 51 px of measured layout).
+ * - A row keeps its own DOM across a frame that adds a row: a group's open state lives on its `<details>`
+ *   element, so an unkeyed list closes it under the operator (review 1).
+ * - The ` · ` between a row's title and its meta is markup, not generated content, so the row still reads as
+ *   two things without styles and to a screen reader (review 4).
+ * - A cyclic `children` graph terminates. `fleet-view.test.ts` says what the grouping makes of it; only the
+ *   page can say the render walk is never handed it (review 5).
  *
  * The transport fake is copied from `ui/app.test.ts:22-37` rather than imported, like every other UI test:
  * that file is the shared harness and stays untouched.
@@ -193,7 +199,10 @@ describe("the fleet section", () => {
 		expect(group!.querySelector("[data-agent='m1']")).toBeTruthy();
 		expect(group!.querySelector("[data-agent='m2']")).toBeTruthy();
 		expect(group!.querySelector("details")).toBeTruthy();
-		expect(group!.textContent).toContain("workflow wf · 2 members");
+		// The group's own line, asserted whole: the row bodies follow it inside the same `<li>`, so a
+		// `toContain("… 1 member")` over the group also matched `"1 members"` and the plural could have
+		// collapsed to always-`members` with nothing red.
+		expect(group!.querySelector("summary")?.textContent).toBe("workflow wf · 2 members");
 		expect(topLevel()).toEqual(["p", "wf:wf"]);
 	});
 
@@ -202,8 +211,45 @@ describe("the fleet section", () => {
 	it("groups a fan-out of one member too, and says member", async () => {
 		await mountFleet(available({ m1: row({ id: "m1", workflowId: "wf", status: "running", startedAt: 1000 }) }));
 		const group = document.querySelector("[data-role='fleet'] [data-workflow='wf']");
-		expect(group?.textContent).toContain("workflow wf · 1 member");
+		expect(group?.querySelector("summary")?.textContent).toBe("workflow wf · 1 member");
 		expect(group?.querySelector("[data-agent='m1']")).toBeTruthy();
+	});
+
+	// T46.4 measured a nested child landing **5.9 s** after its parent, so a frame that adds a row arrives
+	// while the operator is reading an opened group. `{#each fleet as node}` keyed by index shifts every
+	// node one place when a row sorts in front of the group, and Svelte rebuilds the group's `<details>` —
+	// so the panel collapses itself mid-read.
+	it("keeps an opened workflow group open when a new row sorts in front of it", async () => {
+		const fanout = {
+			m1: row({ id: "m1", workflowId: "wf", status: "running", startedAt: 4000 }),
+			m2: row({ id: "m2", workflowId: "wf", status: "running", startedAt: 5000 }),
+		};
+		const transport = await mountFleet(available(fanout));
+		const details = document.querySelector<HTMLDetailsElement>("[data-workflow='wf'] details")!;
+		fireEvent.click(document.querySelector("[data-workflow='wf'] summary")!);
+		await tick();
+		expect(details.open).toBe(true);
+		await push(transport, available({ early: row({ id: "early", startedAt: 100 }), ...fanout }));
+		expect(topLevel()).toEqual(["early", "wf:wf"]);
+		expect(document.querySelector("[data-workflow='wf'] details")).toBe(details);
+		expect(details.open).toBe(true);
+	});
+
+	// The same argument one level down: the child that lands late shifts the indices of the siblings it lands
+	// among, so a nested list keyed by index repaints the row that was already there instead of keeping it.
+	it("keeps a nested row's own element when an earlier sibling lands", async () => {
+		const transport = await mountFleet(available({
+			p: row({ id: "p", startedAt: 1 }),
+			c: row({ id: "c", parentAgentId: "p", startedAt: 30 }),
+		}));
+		const nested = document.querySelector("[data-agent='c']");
+		await push(transport, available({
+			p: row({ id: "p", startedAt: 1 }),
+			c0: row({ id: "c0", parentAgentId: "p", startedAt: 20 }),
+			c: row({ id: "c", parentAgentId: "p", startedAt: 30 }),
+		}));
+		expect([...document.querySelectorAll("[data-agent='p'] > ul > li")].map((n) => n.getAttribute("data-agent"))).toEqual(["c0", "c"]);
+		expect(document.querySelector("[data-agent='c']")).toBe(nested);
 	});
 
 	it("shows the clamped thinking level as low → off", async () => {
@@ -246,6 +292,10 @@ describe("the fleet section", () => {
 		const line = document.querySelector("[data-role='fleet-empty']");
 		expect(line?.textContent).toContain("permissions.askBeforeUse");
 		expect(line?.textContent).toContain(".flypi/agent/settings.json");
+		// The diagnosis alone leaves the operator at a wall: the half that works is that taking the name off
+		// that list is what lets the tool run.
+		expect(line?.textContent).toMatch(/removing the name from that list/i);
+		expect(line?.textContent).toMatch(/lets the tool run/i);
 		expect(line?.textContent).not.toMatch(/will be asked|you will be prompted/);
 		expect(document.querySelector("[data-role='fleet']")).toBeNull();
 	});
@@ -259,6 +309,40 @@ describe("the fleet section", () => {
 		expect(document.body.textContent).not.toContain("/home/");
 		expect(section()!.innerHTML).not.toContain("sessions");
 	});
+
+	// The gap between the two spans of a row was `content: " · "` in `ui/app.css`, so with styles off — or to
+	// a screen reader — the row read `general-purpose · plans the workrunning`. It is the only text-generating
+	// `content:` in the file while the `" · "` inside the meta is real text, so it belongs in the markup.
+	it("keeps the title→meta separator in the markup, not in generated content", async () => {
+		await mountFleet(available(tree));
+		const sep = document.querySelector("[data-agent='p'] > .fleet-sep");
+		expect(sep?.getAttribute("aria-hidden")).toBe("true");
+		expect(li("p")?.textContent).toContain("plans the work · running");
+	});
+
+	// `parentAgentId` is an unvalidated wire string, so a cyclic `children` graph is constructible. It cannot
+	// reach the page as a node (`ui/lib/fleet-view.test.ts` pins the groupings to `[]`), and mounting one has
+	// to terminate rather than spin the browser — hence the 3 s ceiling: a hang is the failure here.
+	it("mounts a cyclic snapshot and renders no row from it", async () => {
+		await mountFleet(available({
+			a: row({ id: "a", parentAgentId: "b" }),
+			b: row({ id: "b", parentAgentId: "c" }),
+			c: row({ id: "c", parentAgentId: "a" }),
+		}));
+		expect(section()).toBeTruthy();
+		expect(document.querySelectorAll("[data-agent]").length).toBe(0);
+	}, 3000);
+
+	// The cycle must not take the healthy part of the fleet with it.
+	it("renders a healthy root beside a cycle, and none of the cycle", async () => {
+		await mountFleet(available({
+			p: row({ id: "p", startedAt: 1 }),
+			a: row({ id: "a", parentAgentId: "b", startedAt: 2 }),
+			b: row({ id: "b", parentAgentId: "c", startedAt: 3 }),
+			c: row({ id: "c", parentAgentId: "a", startedAt: 4 }),
+		}));
+		expect(topLevel()).toEqual(["p"]);
+	}, 3000);
 
 	// The T46.6 boundary, pinned in the DOM rather than in a comment (decision 6).
 	it("offers no control at all on a fleet row", async () => {

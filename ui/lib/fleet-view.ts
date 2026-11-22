@@ -8,8 +8,8 @@
  * the order must come from `startedAt` and never from key or arrival order, and a nested child can land
  * 5.9 s after its parent, so a row naming an absent parent must survive at top level — and both are
  * pure-data questions a test has to reach without rendering. The other is the `ui/**` branch floor: the row
- * text is composed here, where it is covered, because Svelte's interpolated multi-branch text is what has
- * been spending it (`ui/ActivityPanel.svelte`'s comment on `peekLabel`).
+ * text and the group's line are composed here, where they are covered, because Svelte's interpolated
+ * multi-branch text is what has been spending it (`ui/ActivityPanel.svelte`'s comment on `peekLabel`).
  *
  * Types only from the server, so nothing of `src/server/*` enters the browser bundle.
  */
@@ -74,6 +74,17 @@ export function fleetGroups(snapshot: SubagentsSnapshot | undefined): FleetNode[
 }
 
 /**
+ * The identity the page keys one node by, so that a frame adding a row cannot shift it to another index and
+ * make Svelte rebuild it. That is not cosmetic here: a group's open state lives on its own `<details>`
+ * element, and T46.4 measured a nested child landing **5.9 s** after its parent, so a frame that sorts a new
+ * row in front of an opened group is the normal case rather than an edge one. Agent ids and workflow ids are
+ * separate namespaces, so the group's key is prefixed rather than trusted to differ.
+ */
+export function fleetNodeKey(node: FleetNode): string {
+	return node.kind === "agent" ? node.row.id : `wf:${node.workflowId}`;
+}
+
+/**
  * The three strings one row shows: its name, the facts worth one line, and — when the host cannot reach
  * this agent at all — why. Every segment is there only when the row actually carries it, so a row from a
  * route that reports nothing says `running` and nothing else.
@@ -95,6 +106,16 @@ export function fleetRowText(row: FleetRow): { title: string; meta: string; noCo
 	// sessionFile ($SA/src/agent-manager.ts:598-604), and a row must not claim a control the host cannot
 	// honour for it.
 	return { title, meta, noControlReason: row.handle === undefined ? NO_CONTROL : "" };
+}
+
+/**
+ * The workflow group's own line: which fan-out it is, and how many members it collected. Composed here for
+ * the reason `fleetRowText` is — the panel iterates and this module computes, and an interpolated
+ * multi-branch expression in markup is what spends the `ui/**` branch floor.
+ */
+export function workflowLine(group: Extract<FleetNode, { kind: "workflow" }>): string {
+	const n = group.rows.length;
+	return `workflow ${group.workflowId} · ${n} ${n === 1 ? "member" : "members"}`;
 }
 
 /** A row's own start time, or the beginning of the epoch for one that never reported it. */

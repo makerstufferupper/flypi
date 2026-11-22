@@ -208,7 +208,9 @@ details.thinking summary { cursor: pointer; color: var(--muted); font-size: 12px
 .fleet ul { list-style: none; margin: 0; padding-left: 0.9rem; }
 .fleet li { font-size: 13px; padding: 0.1rem 0; overflow-wrap: anywhere; }
 .fleet .fleet-meta { color: var(--muted); font-size: 12px; }
-.fleet .fleet-meta::before { content: " · "; color: var(--muted); }
+/* The ` · ` between a row's title and its meta is markup now (`ActivityPanel.svelte`), not generated
+   content: with styles off or read out, the row has to say it. Only its colour lives here. */
+.fleet .fleet-sep { color: var(--muted); }
 .fleet-nocontrol { margin: 0; color: var(--muted); font-size: 11.5px; }
 .fleet-workflow > details > summary { font-size: 13px; }
 /* A config view — the settings files (ui/SettingsPanel.svelte) or the vault (ui/SecretsPanel.svelte). It
