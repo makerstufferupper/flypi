@@ -1,0 +1,136 @@
+{
+ "note": "Verbatim `subagents:*` payloads, copied out of the recorded spike run\n.scratch/live/t46-spike-run.log. Nothing here was written by hand: every event names the log line its\npayload came from, and its `data` is that line's payload text. The harness logged payloads as\n`JSON.stringify(payload).slice(0, 400)` (.scratch/spike/t46-0-spike.ts:275), so anything over 400 chars\nis clipped *in the log*. Only :completed is (log:127); it is kept here as the logged prefix closed at\nits last complete top-level key (`tokens`), so every value stays a logged byte and nothing was invented\nto fill the clip — the clipped tail was `usage`, which no reducer arm reads.\n\nRecorded against pi-subagents 0.26.0 (log:39: `version=0.26.0 read from\n~/.pi/agent/npm/node_modules/@tintinweb/pi-subagents/package.json`), which is what was installed then;\nthe installed extension today is 0.26.2, whose `SubagentInfo`\n($SA/src/subagent-info.ts:76-95) also carries `depth`, `startedAt` and `completedAt?` on the lifecycle\npayloads. So the recorded :started and :completed carry no timestamp: that is the older payload shape,\nnot a reducer that lost one.\n\n`backgroundAgent` is one real background spawn end to end, and :started (log:112) precedes :created\n(log:113) — the arrival order recorded at log:137, and the order in 4/4 observed processes.\nDrop its :created row and it is an RPC-spawned agent: an RPC-spawned agent emits no top-level :created\nat all ($SA/docs/rpc.md:378).\n\n`usageOnlyChildren` are the two agents that never appeared in any other channel: the nested one at\nlog:179 (depth 2, parentAgentId set, no workflowId) and the workflow member at log:201, quoted at\n.scratch/live/t46-spike.md:231-234 (workflowId set, no parentAgentId, depth 1).\n\n`emptyPayloads` are literal: :ready and :disposed each emit `{}` ($SA/src/index.ts:847 and :1152).\n:steered, :failed, :disposed and :compacted never fired during the spike\n(.scratch/live/t46-spike.md:494-495), so those arms are read off the extension source instead.",
+ "backgroundAgent": [
+  {
+   "channel": "subagents:started",
+   "log": "t46-spike-run.log:112",
+   "data": {
+    "id": "1cccd36f-2429-475",
+    "type": "general-purpose",
+    "description": "read SPIKE.md"
+   }
+  },
+  {
+   "channel": "subagents:created",
+   "log": "t46-spike-run.log:113",
+   "data": {
+    "id": "1cccd36f-2429-475",
+    "type": "general-purpose",
+    "description": "read SPIKE.md",
+    "isBackground": true
+   }
+  },
+  {
+   "channel": "subagents:usage",
+   "log": "t46-spike-run.log:125",
+   "data": {
+    "id": "1cccd36f-2429-475",
+    "type": "general-purpose",
+    "description": "read SPIKE.md",
+    "model": "macstrata/qwen3.8-flash-next-unsloth-ud-q4_k_xl",
+    "thinking": "medium",
+    "depth": 1,
+    "usage": {
+     "input": 4517,
+     "output": 58,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 4575,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  {
+   "channel": "subagents:completed",
+   "log": "t46-spike-run.log:127 (the harness clipped this payload at 400 chars)",
+   "data": {
+    "id": "1cccd36f-2429-475",
+    "type": "general-purpose",
+    "description": "read SPIKE.md",
+    "result": "There are **2** markdown headings in SPIKE.md: `# SPIKE` and `## Detail`.",
+    "status": "completed",
+    "toolUses": 1,
+    "durationMs": 8517,
+    "tokens": {
+     "input": 4561,
+     "output": 103,
+     "total": 4664
+    }
+   }
+  }
+ ],
+ "usageOnlyChildren": [
+  {
+   "channel": "subagents:usage",
+   "log": "t46-spike-run.log:179",
+   "data": {
+    "id": "1238c94a-94cb-400",
+    "type": "general-purpose",
+    "description": "Read SPIKE.md and answer",
+    "model": "macstrata/qwen3.8-flash-next-unsloth-ud-q4_k_xl",
+    "thinking": "medium",
+    "depth": 2,
+    "parentAgentId": "331f4a93-a695-40f",
+    "usage": {
+     "input": 4112,
+     "output": 65,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 4177,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  {
+   "channel": "subagents:usage",
+   "log": "t46-spike-run.log:201",
+   "data": {
+    "id": "fd627aed-3b53-447",
+    "type": "general-purpose",
+    "description": "Say the word alpha.",
+    "model": "macstrata/qwen3.8-flash-next-unsloth-ud-q4_k_xl",
+    "thinking": "medium",
+    "depth": 1,
+    "workflowId": "wf_b69b778d3ecf",
+    "usage": {
+     "input": 3968,
+     "output": 74,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "totalTokens": 4042,
+     "cost": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 0
+     }
+    }
+   }
+  }
+ ],
+ "emptyPayloads": [
+  {
+   "channel": "subagents:ready",
+   "source": "$SA/src/index.ts:847",
+   "data": {}
+  },
+  {
+   "channel": "subagents:disposed",
+   "source": "$SA/src/index.ts:1152",
+   "data": {}
+  }
+ ]
+}
