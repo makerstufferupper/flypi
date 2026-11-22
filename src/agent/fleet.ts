@@ -461,7 +461,7 @@ export interface FleetStore {
 	 * content either way, so a reader must not key on the identity; the store's no-op push decision reads the
 	 * reducer's identity, not this method's.
 	 *
-	 * Cheap enough to call on every push and every read: three `redactSecrets` calls per row at most, against
+	 * Cheap enough to call on every push and every read: four `redactSecrets` calls per row at most, against
 	 * a value list this process caches for 5 s (`src/secrets/redact.ts:36`) — no decrypt and no vault read per
 	 * call, which is what makes it affordable to put on the read path rather than memoise it.
 	 */
@@ -511,19 +511,31 @@ const AVAILABILITY_TIMEOUT_MS = 5_000;
 const COALESCE_MS = 250;
 
 /**
- * The row as it leaves the server, and the last thing that happens to it: `description`, `result` and
- * `error` with this process's vault values replaced by `[secret:NAME]`, every other field byte for byte as
- * the store holds it.
+ * The row as it leaves the server, and the last thing that happens to it: `description`, `result`, `error`
+ * and `alias` with this process's vault values replaced by `[secret:NAME]`, every other field byte for byte
+ * as the store holds it.
  *
- * **Three fields, chosen here.** Those three are the text a model wrote — a task line the caller typed or an
- * agent generated, and the report or failure text the agent produced — and a model that was handed a
- * credential repeats it, in the same breath as it answers. Everything else on the row is an id, an enum, a
- * path, a number or pi's `usage` object, and rewriting one of those breaks whatever keys or matches on it:
- * a row whose `type` came back as `"[secret:fleet_api_key]"` is a row the panel can neither group nor drill
- * into, and a row whose `id` came back that way is a key nothing holds. So `id`, `type`, `status`, `model`,
- * `thinking`, `requestedThinking`, `handle`, `alias`, `sessionFile`, the timestamps, `usage` and the booleans
- * are untouched — and the cost of that choice is honest: a vault value that lands in one of *those* fields
- * goes out verbatim. `tests/agent/fleet.test.ts` pins the boundary from both sides.
+ * **Four fields, chosen here.** Those four are text a model wrote — a task line the caller typed or an
+ * agent generated, the report or failure text the agent produced, and the agent's own name — and a model
+ * that was handed a credential repeats it, in the same breath as it answers. Everything else on the row is
+ * an id, an enum, a path, a number or pi's `usage` object, and rewriting one of those breaks whatever keys
+ * or matches on it: a row whose `type` came back as `"[secret:fleet_api_key]"` is a row the panel can
+ * neither group nor drill into, and a row whose `id` came back that way is a key nothing holds. So `id`,
+ * `type`, `status`, `model`, `thinking`, `requestedThinking`, `handle`, `sessionFile`, the timestamps,
+ * `usage` and the booleans are untouched — and the cost of that choice is honest: a vault value that lands
+ * in one of *those* fields goes out verbatim. `tests/agent/fleet.test.ts` pins the boundary from both sides.
+ *
+ * **`alias` is in, and `handle` only looks like it belongs there.** `alias` reads like an identifier, which
+ * is the trap. It is the calling model's own `name` argument (`$SA/src/index.ts:1689-1694`, offered as
+ * "worth setting when several agents of the same type run at once") put through `handleBase`
+ * (`$SA/src/mention.ts:50-57`) into `record.alias` (`$SA/src/agent-manager.ts:651-652`) — and `handleBase`
+ * keeps `[a-z0-9_-]` verbatim, lowercased and truncated at 64, which is exactly the alphabet of `sk-…` and
+ * `ghp_…`. A model that names an agent after a credential it was handed therefore ships the value byte for
+ * byte, next to a `description` reading `[secret:NAME]`. `handle` stays out on evidence rather than on
+ * looks: it is `assignHandle(handleBase(type))` (`$SA/src/agent-manager.ts:602-608`) — derived from the
+ * agent **type**, never from a payload — and on a live row it is `undefined` at all, since it rides on the
+ * persisted entry and on no event (`reconstruct`'s note). `sessionFile` ships an absolute host path, which
+ * redaction cannot fix and decision 2 keeps; it is a risk-ledger item, not a field of this function's.
  *
  * **The limit, and it is not a small one** (plan D12, risk R2): `redactSecrets` takes no vault — it pulls its
  * values from a process-wide source whose only wiring site in this tree is `setSecretSource` inside
@@ -539,17 +551,22 @@ const COALESCE_MS = 250;
  * (`src/server/session-registry.ts`) — so one call here covers both. It costs no memoisation: a row nothing
  * matched comes back as **the object the store holds**, since JS strings compare by value and an unchanged
  * redaction *is* the same string. The allocation happens on the rows that carry a value, and nowhere else.
+ * The copy is load-bearing rather than tidy: writing the placeholder onto the row instead would bake it
+ * into the store, and a row whose value had left the vault once would read `"[secret:NAME]"` forever. The
+ * disclosure test pins it — snapshot, `closeSecretSource()`, re-read, and the store still says plaintext.
  */
 function redactedRow(row: FleetRow): FleetRow {
 	// Read by value, not by presence: `result` and `error` are absent on a running row, and `reconstruct`
-	// hands back a stored `""` as no text at all (`text()`), so "absent" is the common case for both.
+	// hands back a stored `""` as no text at all (`text()`), so "absent" is the common case for both — and
+	// for `alias` too, which no event carries and only a persisted entry may.
 	const result = row.result === undefined ? row.result : redactSecrets(row.result);
 	const error = row.error === undefined ? row.error : redactSecrets(row.error);
+	const alias = row.alias === undefined ? row.alias : redactSecrets(row.alias);
 	const description = redactSecrets(row.description);
-	if (description === row.description && result === row.result && error === row.error) return row;
+	if (description === row.description && result === row.result && error === row.error && alias === row.alias) return row;
 	// A copy, and only on this path — so a redacted row never aliases the store's own row, and a caller that
 	// wrote to the snapshot it was handed could not rewrite the fleet.
-	return { ...row, description, result, error };
+	return { ...row, description, result, error, alias };
 }
 
 /** Every row of the fleet through `redactedRow`, and the record itself only when at least one row changed. */

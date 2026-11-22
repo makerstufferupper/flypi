@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flypiEventBus } from "../../src/agent/bus.ts";
 import { closeFleet, type FleetStore, installFleetBus, isTerminalStatus, openFleet, reconstruct, reduceFleet, type FleetRow, type SubagentsSnapshot } from "../../src/agent/fleet.ts";
-import { containsSecret, redactSecrets } from "../../src/secrets/redact.ts";
+import { closeSecretSource, containsSecret, redactSecrets } from "../../src/secrets/redact.ts";
 import type { SecretStore } from "../../src/secrets/vault.ts";
 import { tempConnectedVault } from "../helpers/secret-vault.ts";
 
@@ -1312,10 +1312,11 @@ describe("reconstruct — the finished fleet, off the extension's own session en
  * faked by calling `setSecretSource` from the test: the wiring is part of what is under test, and a fixture
  * that wired it by hand would pass in a process that redacts nothing (plan D12, risk R2).
  *
- * Three fields are in scope, and `redactedRow` in `src/agent/fleet.ts` carries the reason: `description`,
+ * Four fields are in scope, and `redactedRow` in `src/agent/fleet.ts` carries the reason: `description`,
  * `result` and `error` are text a model wrote — a task line and a report, either of which can quote a
- * credential that was in the agent's context. The rest of the row is ids, enums, paths, numbers and a
- * `usage` object, and rewriting one of those breaks whatever keys or matches on it. The redaction runs in
+ * credential that was in the agent's context — and `alias` is too, despite looking like an identifier. The
+ * rest of the row is ids, enums, paths, numbers and a `usage` object, and rewriting one of those breaks
+ * whatever keys or matches on it. The redaction runs in
  * `snapshot()` — the one reader both exits use — so the store keeps what the bus said and the daemon log
  * stays a thing a row can be debugged against.
  */
@@ -1381,6 +1382,13 @@ describe("redaction — the vault's values do not ride out on a fleet row", () =
 		store.apply("subagents:failed", { id: failed, status: "error", error: `curl -u ${SECRET}@internal exited 7` });
 		expect(store.snapshot().agents[failed]!.error).toBe(`curl -u ${MARK}@internal exited 7`);
 
+		// The agent's own name — the fourth field, and model text like the other three. `Agent({ name })`
+		// becomes `record.alias` through `handleBase`, which keeps `[a-z0-9_-]` verbatim, so a key handed to
+		// the calling model survives it byte for byte (`sk-…` is all `[a-z0-9_-]`). It reaches a row only on a
+		// persisted entry, so the seeded row is where the disclosure shows it.
+		store.seed([{ ...entries.completedAgent, data: { ...entries.completedAgent.data, alias: SECRET } }]);
+		expect(store.snapshot().agents[FINISHED]!.alias).toBe(MARK);
+
 		// The whole snapshot is what goes on the wire, so the whole snapshot is what must be clean.
 		expect(JSON.stringify(store.snapshot())).not.toContain(SECRET);
 		// And the store still holds what the bus said: the redaction is a property of the read, not of the
@@ -1388,6 +1396,17 @@ describe("redaction — the vault's values do not ride out on a fleet row", () =
 		// compared against — keeps the text the event carried.
 		const quoting = startedQuoting(`read SPIKE.md using ${SECRET}`);
 		expect(reduceFleet({}, quoting.channel, quoting.data, NOW)[SPAWNED]!.description).toBe(`read SPIKE.md using ${SECRET}`);
+		// And the same claim about the **store's own rows**, which the line above cannot make: it reads a fresh
+		// reducer call rather than this store. `redactedRow` copies (`{ ...row, … }`) instead of writing onto
+		// the row it was handed, and the harm in writing through is not aliasing — it is that the placeholder
+		// gets baked in, so once the value leaves the vault the row reads `"use [secret:fleet_api_key]"`
+		// forever and no later reader ever sees the text the bus carried. Take the source away and redaction
+		// is the identity, so plaintext off this snapshot means the row was never rewritten.
+		//
+		// Deliberately not asserted off the push count: the coalescer arms a 250 ms window, so a read that
+		// rewrote the store would not move a push synchronously either and the assertion would pass either way.
+		closeSecretSource();
+		expect(store.snapshot().agents[SPAWNED]!.description).toBe(`read SPIKE.md using ${SECRET}`);
 	});
 
 	// A row can also arrive from `seed` — a persisted `subagents:record` entry whose `result` is the whole
@@ -1445,10 +1464,11 @@ describe("redaction — the vault's values do not ride out on a fleet row", () =
 		expect(store.snapshot().agents).toBe(rows);
 	});
 
-	// The boundary, pinned from the other side. These fields carry the vault's value here because the value
+	// The boundary, pinned from the other side — with one field that moved out of it, `alias`, below. These
+	// fields carry the vault's value here because the value
 	// is what makes the assertion mean something, not because it is realistic for a model slug to be a
 	// credential: `id` is how the rows are keyed and how T46.6's drilldown asks, `type` is what the panel
-	// groups and matches on, `handle`/`alias` are how an agent is addressed, `sessionFile` is the file the
+	// groups and matches on, `handle` is how an agent is addressed, `sessionFile` is the file the
 	// drilldown opens. Redact one of those and the row arrives with a value nobody can look up — a row whose
 	// `type` reads `[secret:fleet_api_key]` is a row that cannot be grouped, matched or drilled into, and a
 	// row whose `id` reads that is a key nothing holds. The cost of that choice is stated in `redactedRow`:
@@ -1472,13 +1492,18 @@ describe("redaction — the vault's values do not ride out on a fleet row", () =
 		expect(row.workflowId).toBe(`wf-${SECRET}`);
 		expect(row.description).toBe("read SPIKE.md");
 
-		// `handle`, `alias` and `sessionFile` reach a row only through a persisted entry, so the seeded row
-		// is where those three are pinned: the drilldown addresses the agent by `handle` and opens
-		// `sessionFile`, and a rewritten path opens nothing.
+		// `handle` and `sessionFile` reach a row only through a persisted entry, so the seeded row is where
+		// they are pinned: the drilldown addresses the agent by `handle` and opens `sessionFile`, and a
+		// rewritten path opens nothing. `alias` rides on the same entry and looks exactly as much like an
+		// identifier, which is what fooled the first pass at this — but it is `handleBase(name)` over the
+		// calling model's own `name`, and `handleBase` keeps `[a-z0-9_-]` verbatim, so it is free text in an
+		// identifier's clothing. It is redacted; `handle` is not, because that one derives from the agent
+		// **type** and never from a payload a model wrote.
 		store.seed([{ ...entries.completedAgent, data: { ...entries.completedAgent.data, handle: `@${SECRET}`, alias: `alias-${SECRET}` } }]);
 		const seeded = store.snapshot().agents[FINISHED]!;
 		expect(seeded.handle).toBe(`@${SECRET}`);
-		expect(seeded.alias).toBe(`alias-${SECRET}`);
+		expect(seeded.alias).toBe(`alias-${MARK}`);
+		expect(seeded.alias).not.toContain(SECRET);
 		expect(seeded.sessionFile).toContain(".jsonl");
 	});
 });
