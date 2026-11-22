@@ -12,6 +12,7 @@ import { MemoryStore } from "../../src/memory/store.ts";
 import { createTempFlypiRoot, sessionFiles, withProviderConfig } from "../helpers/flypi-root.ts";
 import { firstEvent, harness, settled, stubCreateSession, toolTurn } from "../helpers/flypi-harness.ts";
 import { openTestDb, wordEmbedder } from "../helpers/memory-db.ts";
+import { tempConnectedVault } from "../helpers/secret-vault.ts";
 import { fauxAssistantMessage, fauxText } from "../helpers/stub-model.ts";
 
 describe("session registry", () => {
@@ -939,6 +940,42 @@ describe("the conversation's fleet store", () => {
 		} finally {
 			h.registry.dispose();
 			h.cleanup();
+		}
+	}, 20_000);
+
+	// The reason the redaction lives in `snapshot()` rather than at either exit (T46.4.6): there are two of
+	// them. The resource answers with `fleetSnapshot`, and the push closure re-reads the store rather than
+	// carrying rows of its own, so one call covers both — and one assertion each is what says so. A
+	// redaction bolted to the frame builder would answer the resource in plaintext, and one bolted to the
+	// reader would push plaintext to every page following the fleet.
+	it("hands the redacted text to both exits, the snapshot read and the pushed frame", async () => {
+		// The vault is opened the way the daemon opens its own (`src/daemon/index.ts:156`, before the
+		// registry exists), because `redactSecrets` pulls its values from that wiring and from nothing else
+		// (`src/secrets/vault.ts:394`). No wiring, no redaction — plan D12 and risk R2.
+		const held = tempConnectedVault();
+		const secret = "sk-fleet-4f9c21ab7d30";
+		held.vault.put({ name: "fleet_api_key", value: secret, kind: "password", actor: "test" });
+		const h = await harness(toolTurn());
+		let detach: (() => void) | undefined;
+		try {
+			const conversation = await h.registry.create();
+			const frames: SubagentsFrame[] = [];
+			detach = h.registry.attachUi(conversation.id, (frame) => {
+				if (frame.type === "subagents") frames.push(frame);
+			});
+			flypiEventBus().view(conversation.id).emit("subagents:started", { id: "quoting", type: "general-purpose", description: `read the deploy log for ${secret}` });
+			await new Promise((resolve) => setTimeout(resolve, 400)); // past the 250 ms window a changed row arms
+			const said = "read the deploy log for [secret:fleet_api_key]";
+			expect(frames).toHaveLength(1);
+			expect(frames[0]!.agents["quoting"]!.description).toBe(said);
+			expect(h.registry.fleetSnapshot(conversation.id).agents["quoting"]!.description).toBe(said);
+			expect(JSON.stringify(frames[0])).not.toContain(secret);
+			expect(JSON.stringify(h.registry.fleetSnapshot(conversation.id))).not.toContain(secret);
+		} finally {
+			detach?.();
+			h.registry.dispose();
+			h.cleanup();
+			held.dispose();
 		}
 	}, 20_000);
 

@@ -1193,6 +1193,10 @@ export const ExtensionUiFrame = Type.Object({
  *
  * The sender coalesces: at most one frame per 250 ms, and none at all when the event changed nothing, because
  * `subagents:usage` arrives once per assistant message per agent.
+ *
+ * The row's three free-text fields (`description`, `result`, `error`) arrive redacted against this process's
+ * vault — `src/agent/fleet.ts`'s `snapshot()` is where, which is why the frame and the snapshot answer cannot
+ * disagree about it, and why a value in an id, a `type` or a model slug does not arrive redacted.
  */
 export const SubagentsFrame = Type.Object({
 	type: Type.Literal("subagents"),

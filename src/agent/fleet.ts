@@ -12,6 +12,7 @@
  * `$SA` = `~/.pi/agent/npm/node_modules/@tintinweb/pi-subagents`, read here at 0.26.2.
  */
 import { flypiEventBus } from "./bus.ts";
+import { redactSecrets } from "../secrets/redact.ts";
 
 /**
  * What a row says an agent is doing. The four terminal names are the split at
@@ -450,10 +451,19 @@ export interface FleetStoreOptions {
 /** One conversation's fleet, and the only thing that decides whether an emit is anybody's. */
 export interface FleetStore {
 	/**
-	 * The current availability and rows. `agents` is the object the store holds, not a copy:
-	 * `reduceFleet` replaces it wholesale on a change, so a reader never sees half an event and this
-	 * stays cheap enough to call per push. **Read-only for the caller**: it is the store's own record, and
+	 * The current availability and rows. **Read-only for the caller**, in both directions it can go wrong:
 	 * `reduceFleet` is copy-on-write, so a mutation here rewrites the store's state rather than a copy.
+	 *
+	 * Whether you get the store's own objects or redacted copies is the redaction's doing, not a promise to
+	 * keep: `agents` is the object the store holds when no row carried a vault value — `reduceFleet` replaces
+	 * it wholesale on a change, so a reader never sees half an event, and `redactedRows` allocates nothing it
+	 * does not have to rewrite — and a fresh record holding fresh row copies for the rows that did. Same
+	 * content either way, so a reader must not key on the identity; the store's no-op push decision reads the
+	 * reducer's identity, not this method's.
+	 *
+	 * Cheap enough to call on every push and every read: three `redactSecrets` calls per row at most, against
+	 * a value list this process caches for 5 s (`src/secrets/redact.ts:36`) — no decrypt and no vault read per
+	 * call, which is what makes it affordable to put on the read path rather than memoise it.
 	 */
 	snapshot(): SubagentsSnapshot;
 	/** Fold one `subagents:*` emit in. The process-wide router routes here; nothing else needs to. */
@@ -499,6 +509,58 @@ const AVAILABILITY_TIMEOUT_MS = 5_000;
  * frame an open window collects says everything the folded ones would have.
  */
 const COALESCE_MS = 250;
+
+/**
+ * The row as it leaves the server, and the last thing that happens to it: `description`, `result` and
+ * `error` with this process's vault values replaced by `[secret:NAME]`, every other field byte for byte as
+ * the store holds it.
+ *
+ * **Three fields, chosen here.** Those three are the text a model wrote — a task line the caller typed or an
+ * agent generated, and the report or failure text the agent produced — and a model that was handed a
+ * credential repeats it, in the same breath as it answers. Everything else on the row is an id, an enum, a
+ * path, a number or pi's `usage` object, and rewriting one of those breaks whatever keys or matches on it:
+ * a row whose `type` came back as `"[secret:fleet_api_key]"` is a row the panel can neither group nor drill
+ * into, and a row whose `id` came back that way is a key nothing holds. So `id`, `type`, `status`, `model`,
+ * `thinking`, `requestedThinking`, `handle`, `alias`, `sessionFile`, the timestamps, `usage` and the booleans
+ * are untouched — and the cost of that choice is honest: a vault value that lands in one of *those* fields
+ * goes out verbatim. `tests/agent/fleet.test.ts` pins the boundary from both sides.
+ *
+ * **The limit, and it is not a small one** (plan D12, risk R2): `redactSecrets` takes no vault — it pulls its
+ * values from a process-wide source whose only wiring site in this tree is `setSecretSource` inside
+ * `openSecretVault` (`src/secrets/vault.ts:394`), which `src/daemon/index.ts:156` calls before it builds the
+ * `SessionRegistry` at `:196`. A process that runs these stores **without ever opening a vault has no
+ * source, and this function is the identity there** (`src/secrets/redact.ts:112-123`): every row ships
+ * verbatim, silently. Calling it in a conversation is therefore not a guarantee; being in a process that
+ * opened a vault is. The limit test in `tests/agent/fleet.test.ts` asserts that in words.
+ *
+ * In `snapshot()` rather than in `reduceFleet`, for two reasons: the store keeps what the bus said, so the
+ * rows stay debuggable against the daemon log and every reducer assertion in the test file keeps its plain
+ * text; and `snapshot()` is the one reader both exits share — the `subagents` resource and the push frame
+ * (`src/server/session-registry.ts`) — so one call here covers both. It costs no memoisation: a row nothing
+ * matched comes back as **the object the store holds**, since JS strings compare by value and an unchanged
+ * redaction *is* the same string. The allocation happens on the rows that carry a value, and nowhere else.
+ */
+function redactedRow(row: FleetRow): FleetRow {
+	// Read by value, not by presence: `result` and `error` are absent on a running row, and `reconstruct`
+	// hands back a stored `""` as no text at all (`text()`), so "absent" is the common case for both.
+	const result = row.result === undefined ? row.result : redactSecrets(row.result);
+	const error = row.error === undefined ? row.error : redactSecrets(row.error);
+	const description = redactSecrets(row.description);
+	if (description === row.description && result === row.result && error === row.error) return row;
+	// A copy, and only on this path — so a redacted row never aliases the store's own row, and a caller that
+	// wrote to the snapshot it was handed could not rewrite the fleet.
+	return { ...row, description, result, error };
+}
+
+/** Every row of the fleet through `redactedRow`, and the record itself only when at least one row changed. */
+function redactedRows(rows: Record<string, FleetRow>): Record<string, FleetRow> {
+	let next: Record<string, FleetRow> | undefined;
+	for (const [id, row] of Object.entries(rows)) {
+		const out = redactedRow(row);
+		if (out !== row) next = { ...(next ?? rows), [id]: out };
+	}
+	return next ?? rows;
+}
 
 function createFleetStore(options: FleetStoreOptions): FleetStore {
 	const clock = options.now ?? Date.now;
@@ -561,7 +623,7 @@ function createFleetStore(options: FleetStoreOptions): FleetStore {
 		pushTimer.unref();
 	};
 	return {
-		snapshot: () => ({ availability, agents: rows }),
+		snapshot: () => ({ availability, agents: redactedRows(rows) }),
 		apply(channel, data) {
 			if (closed) return;
 			if (channel === READY) {

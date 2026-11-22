@@ -11,9 +11,10 @@
  * carries none (see `reduceFleet`), and the recorded payloads are from 0.26.0, which carried none on
  * `:started`/`:completed`. Passing it keeps the assertions about time from depending on the clock.
  *
- * The last two sections are T46.4.2: the stateful half (`FleetStore`, `openFleet`, `closeFleet`,
- * `installFleetBus`) driven through the real process router, not a fake one; and T46.4.3:
- * `reconstruct`, which reads the finished fleet back off the session's own entries.
+ * The last three sections are T46.4.2: the stateful half (`FleetStore`, `openFleet`, `closeFleet`,
+ * `installFleetBus`) driven through the real process router, not a fake one; T46.4.3: `reconstruct`, which
+ * reads the finished fleet back off the session's own entries; and T46.4.6: the vault redaction that runs
+ * when the rows are handed out, with the limit that comes with it.
  *
  * Two honest gaps, both written in the fixture's own `note`: its `:completed` carries a `usage` block the
  * harness log clipped away, completed from the shipped payload shape rather than from logged bytes; and
@@ -25,6 +26,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flypiEventBus } from "../../src/agent/bus.ts";
 import { closeFleet, type FleetStore, installFleetBus, isTerminalStatus, openFleet, reconstruct, reduceFleet, type FleetRow, type SubagentsSnapshot } from "../../src/agent/fleet.ts";
+import { containsSecret, redactSecrets } from "../../src/secrets/redact.ts";
+import type { SecretStore } from "../../src/secrets/vault.ts";
+import { tempConnectedVault } from "../helpers/secret-vault.ts";
 
 interface Recorded {
 	channel: string;
@@ -1292,5 +1296,189 @@ describe("reconstruct — the finished fleet, off the extension's own session en
 		const rows = reconstruct({}, ["__proto__", "constructor", "toString"].map((id) => entry({ ...entries.completedAgent.data, id })));
 		expect(Object.keys(rows)).toEqual(["__proto__", "constructor", "toString"]);
 		for (const id of ["__proto__", "constructor", "toString"]) expect(rows[id]!.id).toBe(id);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// T46.4.6 — the vault's values do not leave the server in a subagent's text
+// ---------------------------------------------------------------------------
+
+/**
+ * The fleet's free text crosses the same boundary every other durable write in flypi crosses:
+ * `redactSecrets` (`src/secrets/redact.ts:121`). That function is **process-global and value-pulled** — one
+ * string in, one string out, no vault argument — and it takes its values from `setSecretSource`, whose only
+ * wiring site in the whole tree is `openSecretVault` (`src/secrets/vault.ts:394`). So the vault here is
+ * opened the way a process opens one (`tempConnectedVault`, which calls `openSecretVault`) rather than
+ * faked by calling `setSecretSource` from the test: the wiring is part of what is under test, and a fixture
+ * that wired it by hand would pass in a process that redacts nothing (plan D12, risk R2).
+ *
+ * Three fields are in scope, and `redactedRow` in `src/agent/fleet.ts` carries the reason: `description`,
+ * `result` and `error` are text a model wrote — a task line and a report, either of which can quote a
+ * credential that was in the agent's context. The rest of the row is ids, enums, paths, numbers and a
+ * `usage` object, and rewriting one of those breaks whatever keys or matches on it. The redaction runs in
+ * `snapshot()` — the one reader both exits use — so the store keeps what the bus said and the daemon log
+ * stays a thing a row can be debugged against.
+ */
+describe("redaction — the vault's values do not ride out on a fleet row", () => {
+	const SECRET = "sk-fleet-4f9c21ab7d30";
+	const MARK = "[secret:fleet_api_key]";
+	/** The recorded `:completed` id, reused for the seeded rows so both sources name a real agent. */
+	const FINISHED = "0b20fe8c-f8ad-45d";
+
+	/** Ids this section opened, and the vault it opened, both dropped after every test. */
+	const opened: string[] = [];
+	let held: { vault: SecretStore; dispose(): void } | undefined;
+
+	afterEach(() => {
+		for (const id of opened) closeFleet(id);
+		opened.length = 0;
+		// Disposing matters beyond tidiness: `SecretStore.close()` calls `closeSecretSource()`, and a source
+		// left wired would make the limit test below a lie about this process.
+		held?.dispose();
+		held = undefined;
+	});
+
+	/** A vault holding `SECRET`, wired into this process exactly as the daemon's is (`src/daemon/index.ts:156`). */
+	function vaultWithSecret(): void {
+		held = tempConnectedVault();
+		held.vault.put({ name: "fleet_api_key", value: SECRET, kind: "password", actor: "test" });
+	}
+
+	/** A store driven straight rather than through the bus: no timers to wait out, nothing to route. */
+	function fleet(conversationId: string): FleetStore {
+		opened.push(conversationId);
+		return openFleet(conversationId, { push: () => {}, now: () => NOW });
+	}
+
+	/** The recorded `:started`, told to ask for something that quotes the vault's value. */
+	const startedQuoting = (description: string): Recorded => ({ channel: started!.channel, data: { ...started!.data, description } });
+	/** `apply` one of those, once: an event built twice would be two events. */
+	function apply(store: FleetStore, event: Recorded): void {
+		store.apply(event.channel, event.data);
+	}
+
+	// The disclosure, which is the whole sub-task: a subagent's task line and its report are model text, and
+	// a model that was handed a credential repeats it. Both leave as the placeholder, and nothing in the
+	// snapshot — which is the resource's answer and the frame's body at once — carries the value.
+	it("a vault value in a row's description, result or error leaves as a placeholder", () => {
+		vaultWithSecret();
+		const store = fleet("fleet-redact-disclosure");
+		apply(store, startedQuoting(`read SPIKE.md using ${SECRET}`));
+		// Readable before the completion too: `result` and `error` are absent on a running row, and the
+		// redaction reads the three by value rather than assuming all three are there.
+		expect(store.snapshot().agents[SPAWNED]!.description).toBe(`read SPIKE.md using ${MARK}`);
+		expect(store.snapshot().agents[SPAWNED]!.description).not.toContain(SECRET);
+
+		store.apply(completed!.channel, { ...completed!.data, result: `SPIKE.md quotes ${SECRET} in its setup step` });
+		const done = store.snapshot().agents[SPAWNED]!;
+		expect(done.result).toBe(`SPIKE.md quotes ${MARK} in its setup step`);
+		expect(done.result).not.toContain(SECRET);
+
+		// The failure text — the third free-text field, and the one a page shows in red. It arrives on the
+		// channel that carries no result at all, so it needs its own row.
+		const failed = "9287d557-46a9-4a4";
+		store.apply(started!.channel, { ...started!.data, id: failed, description: "read the deploy log" });
+		store.apply("subagents:failed", { id: failed, status: "error", error: `curl -u ${SECRET}@internal exited 7` });
+		expect(store.snapshot().agents[failed]!.error).toBe(`curl -u ${MARK}@internal exited 7`);
+
+		// The whole snapshot is what goes on the wire, so the whole snapshot is what must be clean.
+		expect(JSON.stringify(store.snapshot())).not.toContain(SECRET);
+		// And the store still holds what the bus said: the redaction is a property of the read, not of the
+		// rows, so `reduceFleet`'s own output — what every section above asserts and what a daemon log is
+		// compared against — keeps the text the event carried.
+		const quoting = startedQuoting(`read SPIKE.md using ${SECRET}`);
+		expect(reduceFleet({}, quoting.channel, quoting.data, NOW)[SPAWNED]!.description).toBe(`read SPIKE.md using ${SECRET}`);
+	});
+
+	// A row can also arrive from `seed` — a persisted `subagents:record` entry whose `result` is the whole
+	// report, kilobytes of agent output written by a previous process. Same exit, so the same redaction; a
+	// redaction bolted to the live event path would let every reopened fleet out with it.
+	it("redacts a seeded entry's report the same way", () => {
+		vaultWithSecret();
+		const store = fleet("fleet-redact-seed");
+		store.seed([{ ...entries.completedAgent, data: { ...entries.completedAgent.data, result: `the report ends with ${SECRET}` } }]);
+		const row = store.snapshot().agents[FINISHED]!;
+		expect(row.result).toBe(`the report ends with ${MARK}`);
+		expect(JSON.stringify(store.snapshot())).not.toContain(SECRET);
+	});
+
+	// The limit, said out loud because the redaction above is not unconditional (plan D12, risk R2).
+	// `redactSecrets` pulls its values from a process-wide source and `openSecretVault` is the only thing in
+	// the tree that wires one; with no source it is the identity, silently (`src/secrets/redact.ts:112-123`).
+	// So a fleet store in a process that never opened a vault redacts **nothing** and every row ships
+	// verbatim. `src/daemon/index.ts` opens its vault before it builds the `SessionRegistry`, so the served
+	// path is covered; this file cannot make that true of some other process, and nobody reading
+	// `snapshot()` should think the call is a guarantee on its own.
+	it("the limit: a process that never opened a vault ships the value verbatim", () => {
+		// The precondition, asserted so this cannot pass because a vault leaked in from a test above it: in
+		// this process, right now, nothing would match anything.
+		expect(containsSecret(SECRET)).toBe(false);
+		const store = fleet("fleet-redact-no-vault");
+		apply(store, startedQuoting(`read SPIKE.md using ${SECRET}`));
+		store.apply(completed!.channel, { ...completed!.data, result: `SPIKE.md quotes ${SECRET}` });
+		const row = store.snapshot().agents[SPAWNED]!;
+		expect(row.description).toBe(`read SPIKE.md using ${SECRET}`);
+		expect(row.result).toBe(`SPIKE.md quotes ${SECRET}`);
+	});
+
+	// Redaction that ate legitimate text would be its own outage: an agent asked to summarise a redacted
+	// transcript quotes `[secret:NAME]` back, and the clean rows are the common case in every conversation
+	// that never touched a credential. Both survive, and a read is stable — a placeholder is not somebody
+	// else's secret, and the second snapshot is the first (`redact.ts:120`'s idempotence, which the store
+	// inherits because it redacts the row it was given rather than the row it handed out last).
+	it("leaves clean text and placeholder-looking text alone, and reads are stable", () => {
+		vaultWithSecret();
+		const store = fleet("fleet-redact-clean");
+		const clean = "read SPIKE.md and report the heading count";
+		const echoed = `the transcript said ${MARK} and nothing else`;
+		apply(store, startedQuoting(clean));
+		store.apply(usageNested!.channel, { ...usageNested!.data, id: NESTED, description: echoed });
+		const rows = store.snapshot().agents;
+		expect(rows[SPAWNED]!.description).toBe(clean);
+		expect(rows[NESTED]!.description).toBe(echoed);
+		// Idempotence on the very text the store handed out.
+		expect(redactSecrets(rows[NESTED]!.description)).toBe(echoed);
+		expect(redactSecrets(rows[SPAWNED]!.description)).toBe(clean);
+		// Stable reads, and cheap ones: nothing matched, so `snapshot()` hands out the rows the store holds
+		// rather than a copy of every row in the fleet — the reference identity the coalescer's no-op test
+		// reads, which is what lets `snapshot()` stay the single choke point without a memo for it.
+		expect(store.snapshot().agents).toBe(rows);
+	});
+
+	// The boundary, pinned from the other side. These fields carry the vault's value here because the value
+	// is what makes the assertion mean something, not because it is realistic for a model slug to be a
+	// credential: `id` is how the rows are keyed and how T46.6's drilldown asks, `type` is what the panel
+	// groups and matches on, `handle`/`alias` are how an agent is addressed, `sessionFile` is the file the
+	// drilldown opens. Redact one of those and the row arrives with a value nobody can look up — a row whose
+	// `type` reads `[secret:fleet_api_key]` is a row that cannot be grouped, matched or drilled into, and a
+	// row whose `id` reads that is a key nothing holds. The cost of that choice is stated in `redactedRow`:
+	// a value that reaches one of these fields is not redacted, and it is on the wire.
+	it("does not rewrite the fields that are ids, enums or paths, even when one carries the value", () => {
+		vaultWithSecret();
+		const store = fleet("fleet-redact-fields");
+		const id = `${SPAWNED}-${SECRET}`;
+		store.apply(started!.channel, { ...started!.data, id, type: `agent-for-${SECRET}`, description: "read SPIKE.md" });
+		store.apply(usageTop!.channel, { ...usageTop!.data, id, model: `macstrata/${SECRET}-q4`, thinking: SECRET, requestedThinking: SECRET, parentAgentId: `parent-${SECRET}`, workflowId: `wf-${SECRET}` });
+		// The key is not rewritten either — the record is addressed by the id, so this is the same refusal,
+		// read off the object rather than off a field of the row.
+		expect(Object.keys(store.snapshot().agents)).toEqual([id]);
+		const row = store.snapshot().agents[id]!;
+		expect(row.id).toBe(id);
+		expect(row.type).toBe(`agent-for-${SECRET}`);
+		expect(row.model).toBe(`macstrata/${SECRET}-q4`);
+		expect(row.thinking).toBe(SECRET);
+		expect(row.requestedThinking).toBe(SECRET);
+		expect(row.parentAgentId).toBe(`parent-${SECRET}`);
+		expect(row.workflowId).toBe(`wf-${SECRET}`);
+		expect(row.description).toBe("read SPIKE.md");
+
+		// `handle`, `alias` and `sessionFile` reach a row only through a persisted entry, so the seeded row
+		// is where those three are pinned: the drilldown addresses the agent by `handle` and opens
+		// `sessionFile`, and a rewritten path opens nothing.
+		store.seed([{ ...entries.completedAgent, data: { ...entries.completedAgent.data, handle: `@${SECRET}`, alias: `alias-${SECRET}` } }]);
+		const seeded = store.snapshot().agents[FINISHED]!;
+		expect(seeded.handle).toBe(`@${SECRET}`);
+		expect(seeded.alias).toBe(`alias-${SECRET}`);
+		expect(seeded.sessionFile).toContain(".jsonl");
 	});
 });
