@@ -15,7 +15,7 @@ import type { FlypiAttachment } from "../../src/shared/attachments.ts";
 import { emptyTranscript, applyEvent, type Transcript } from "../../src/shared/transcript.ts";
 import { applyPerfEvent, emptyPerf, hasMeasurement, type Perf } from "../../src/shared/metrics.ts";
 import { loadLastAnswer, forgetLastAnswer, modelName, saveLastAnswer } from "./last-answer.ts";
-import type { ClientCommand, ConfigFileEdit, ConfigSnapshot, DebugInfo, DefaultsEdit, EndpointEdit, ExtensionUiFrame, McpEdit, McpStatusSnapshot, MemoryEdit, MemorySnapshot, PackagesSnapshot, PiVersions as PiVersionsSnapshot, SchedulerSnapshot, SecretEdit, SecretsSnapshot, ServerFrame, SessionSummary, SubagentAgentsSnapshot } from "../../src/server/protocol.ts";
+import type { ClientCommand, ConfigFileEdit, ConfigSnapshot, DebugInfo, DefaultsEdit, EndpointEdit, ExtensionUiFrame, McpEdit, McpStatusSnapshot, MemoryEdit, MemorySnapshot, PackagesSnapshot, PiVersions as PiVersionsSnapshot, SchedulerSnapshot, SecretEdit, SecretsSnapshot, ServerFrame, SessionSummary, SubagentAgentsSnapshot, SubagentsSnapshot } from "../../src/server/protocol.ts";
 import type { ResourceName } from "../../src/shared/resources.ts";
 import type { View } from "./route.ts";
 import type { FlypiThinkingLevel } from "../../src/agent/runtime.ts";
@@ -36,6 +36,8 @@ interface Chat {
 	/** The model this conversation answers on, as the app last heard it. */
 	modelInUse: string | null;
 	debug?: DebugInfo;
+	/** This conversation's subagents, as the snapshot it asked for and the frames it pushed last showed them. */
+	fleet?: SubagentsSnapshot;
 	/** Set when the daemon says a turn in this session was cut short by a restart. */
 	interruptedAt?: string;
 	extensionNotes: { message: string; level: string }[];
@@ -183,6 +185,8 @@ export class FlypiAppState {
 	#bindTargets = new Map<string, BindTarget>();
 	/** Which chat a `debug` request was asked for, so a late reply refreshes that chat and not the one on screen. */
 	#debugTargets = new Map<string, string>();
+	/** Which chat a `subagents` request was asked for, for the same reason — its snapshot names no conversation. */
+	#fleetTargets = new Map<string, string>();
 	#pendingRequest = new Map<string, (result: { conversationId?: string; sessionPath?: string; sessions?: SessionSummary[]; debug?: DebugInfo; config?: ConfigSnapshot; scheduler?: SchedulerSnapshot }) => void>();
 	// Not a resource: installUpdate keeps its own request Set next to the other Maps (`#requests` is the resource lanes).
 	#updateRequests: Set<string> = new Set();
@@ -222,6 +226,11 @@ export class FlypiAppState {
 
 	get debug(): DebugInfo | undefined {
 		return this.#activeChat()?.debug;
+	}
+
+	/** The fleet of the chat on screen. Every other conversation's rows stay on its own chat. */
+	get fleet(): SubagentsSnapshot | undefined {
+		return this.#activeChat()?.fleet;
 	}
 
 	get interruptedAt(): string | undefined {
@@ -431,6 +440,9 @@ export class FlypiAppState {
 			if (shouldWatch && !watching) {
 				this.#watched.add(chat.conversationId);
 				this.send({ type: "resume", conversationId: chat.conversationId, afterSeq: chat.lastSeq });
+				// The fleet is re-read as the conversation attaches: `resume` has no result ack and no
+				// replay-finished frame, so the read is what fills a conversation that pushes nothing.
+				this.loadFleet(chat);
 			} else if (!shouldWatch && watching) {
 				this.#watched.delete(chat.conversationId);
 				this.send({ type: "unsubscribe", conversationId: chat.conversationId });
@@ -588,6 +600,17 @@ export class FlypiAppState {
 		const requestId = nextId();
 		this.#debugTargets.set(requestId, chat.id);
 		void this.request({ type: "debug", conversationId: chat.conversationId, requestId });
+	}
+
+	/**
+	 * Ask for one chat's fleet. Per conversation, unlike every other resource read: `subagents` is the first
+	 * whose command carries a `conversationId` (`src/shared/resources.ts:30`), because one daemon answers many
+	 * conversations and a read that named none could only describe the wrong one.
+	 */
+	loadFleet(chat: Chat): void {
+		const requestId = nextId();
+		this.#fleetTargets.set(requestId, chat.id);
+		void this.request({ type: "subagents", conversationId: chat.conversationId, requestId });
 	}
 
 	// ---- The page's views and the global settings surfaces -------------------------------------------------
@@ -879,6 +902,15 @@ export class FlypiAppState {
 				chat.extensionDialog = frame;
 				return;
 			}
+			case "subagents": {
+				// The push names the conversation it came from, so it is addressed like an event frame — and a
+				// conversation this page holds no chat for is dropped rather than adopted: there is no chat whose
+				// fleet a stranger's agents could be written into.
+				const chat = this.chats.find((candidate) => candidate.conversationId === frame.conversationId);
+				if (!chat) return;
+				chat.fleet = { availability: frame.availability, agents: frame.agents };
+				return;
+			}
 			case "mcpAuth":
 				// The URL a sign-in is waiting on its redirect for. Nothing else carries it: this page asked for
 				// the sign-in, so it knows which row the frame belongs to.
@@ -926,6 +958,15 @@ export class FlypiAppState {
 						// that were measured on a different one.
 						this.#keepNumbersFor(chat, modelName(frame.debug));
 					}
+				}
+				if (frame.subagents) {
+					// Routed by the request id: the snapshot carries no conversation id and the dispatcher echoes
+					// none (src/server/index.ts:302), so this is the only thing that tells a late answer for a chat
+					// you left apart from the one on screen. `requestId` is required on a result frame.
+					const askedFor = this.#fleetTargets.get(frame.requestId);
+					this.#fleetTargets.delete(frame.requestId);
+					const chat = this.chats.find((candidate) => candidate.id === askedFor) ?? (frame.conversationId ? this.chats.find((candidate) => candidate.conversationId === frame.conversationId) : undefined) ?? this.#activeChat();
+					if (chat) chat.fleet = frame.subagents;
 				}
 				if (frame.scheduler) this.scheduler = frame.scheduler;
 				if (frame.secrets) {
