@@ -11,8 +11,9 @@
  * carries none (see `reduceFleet`), and the recorded payloads are from 0.26.0, which carried none on
  * `:started`/`:completed`. Passing it keeps the assertions about time from depending on the clock.
  *
- * The last section is T46.4.2: the stateful half (`FleetStore`, `openFleet`, `closeFleet`,
- * `installFleetBus`) driven through the real process router, not a fake one.
+ * The last two sections are T46.4.2: the stateful half (`FleetStore`, `openFleet`, `closeFleet`,
+ * `installFleetBus`) driven through the real process router, not a fake one; and T46.4.3:
+ * `reconstruct`, which reads the finished fleet back off the session's own entries.
  *
  * Two honest gaps, both written in the fixture's own `note`: its `:completed` carries a `usage` block the
  * harness log clipped away, completed from the shipped payload shape rather than from logged bytes; and
@@ -23,7 +24,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flypiEventBus } from "../../src/agent/bus.ts";
-import { closeFleet, type FleetStore, installFleetBus, openFleet, reduceFleet, type FleetRow } from "../../src/agent/fleet.ts";
+import { closeFleet, type FleetStore, installFleetBus, isTerminalStatus, openFleet, reconstruct, reduceFleet, type FleetRow } from "../../src/agent/fleet.ts";
 
 interface Recorded {
 	channel: string;
@@ -40,6 +41,25 @@ interface Fixture {
 }
 
 const fixture = JSON.parse(readFileSync(join(import.meta.dirname, "..", "fixtures", "subagents", "events.json"), "utf8")) as Fixture;
+
+/** One pi session entry, as `sessionManager.getBranch()` hands it. Only `type`/`customType`/`data` are read. */
+interface Entry {
+	type: string;
+	customType?: string;
+	data?: Record<string, unknown>;
+}
+
+interface EntryFixture {
+	note: string;
+	completedAgent: Entry;
+	resumeChain: Entry[];
+	steered: Entry;
+	error: Entry;
+	aborted: Entry;
+	running: Entry;
+}
+
+const entries = JSON.parse(readFileSync(join(import.meta.dirname, "..", "fixtures", "subagents", "record-entries.json"), "utf8")) as EntryFixture;
 
 const NOW = 1_764_000_000_000;
 /** The one background spawn recorded end to end (log:112,113,125,127). */
@@ -691,5 +711,316 @@ describe("FleetStore — routed by conversation over the real router", () => {
 		expect(() => store.snapshot()).not.toThrow();
 		expect(store.snapshot().availability).toBe("unknown");
 		expect(Object.keys(store.snapshot().agents)).toEqual([SPAWNED]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// T46.4.3 — reconstruct the finished fleet off the session's own entries
+// ---------------------------------------------------------------------------
+
+/**
+ * `reconstruct(rows, entries)` reads what the extension leaves in the session, the way
+ * `src/agent/goals.ts:149-155` reads `flypi-goal` entries: scan the branch, match `customType`, last
+ * entry per id wins. The fixtures are real entries off this machine's own session files —
+ * `tests/fixtures/subagents/record-entries.json` names the file each came from and says which of its
+ * fields carry placeholders in place of the recorded free text — and
+ * that file's `note` carries the finding that shapes every row below: an entry exists only for a
+ * **top-level agent that settled**, because the only append that writes one for a finished agent sits
+ * behind `if (!isTopLevelAgent(record)) return;` (`$SA/src/index.ts:521`, the append at `:525`). So a
+ * reopen shows top-level agents only, each with no `depth`, no tree, no `model`, no `usage` and no
+ * cost — none of those is a field of `AgentRecordEntryData` (`$SA/src/agent-record-entry.ts:25-45`).
+ */
+describe("reconstruct — the finished fleet, off the extension's own session entries", () => {
+	/** The agent ids in `data.id`, which is what rows key off — not the envelope's own `id`, another string. */
+	const FINISHED = "0b20fe8c-f8ad-45d";
+	const RESUMED = "1126ec61-f442-4de";
+	const STEERED = "872796c9-3a23-4ca";
+	const FAILED = "9287d557-46a9-4a4";
+	const ABORTED = "523921b2-a0f2-486";
+	const UNFINISHED = "6e0a2c1f-9b47-4a0";
+
+	/** Wrap data the way pi's `CustomEntry` does, for the rows that need an entry the fixtures do not carry. */
+	function entry(data: Record<string, unknown>): Entry {
+		return { type: "custom", customType: "subagents:record", data };
+	}
+
+	// Decision 6 as revised: **the completion time is the signal; a status label is not a finish
+	// indicator.** They are still read in an order of trust — a terminal label first, because it is the
+	// extension's own word for how the run ended and it survives an unreadable `completedAt`, then the
+	// completion time — so `interrupted` needs the record to say *neither*: no terminal status and no
+	// `completedAt`. An entry is appended only on the settle path (`$SA/src/index.ts:525`, second site
+	// `:2195`), so that pair is the one thing in the record that says the agent never settled — and no live
+	// agent can back a row in a store that was just rebuilt.
+	//
+	// No such entry exists on disk, and that is stated rather than hidden: across the 233
+	// `subagents:record` entries read off this machine's session files **0** carry no `completedAt`
+	// (167 `completed`, 59 `steered`, 4 `stopped`, 2 `error`, 1 `aborted`, 0 `running`) — a writer that
+	// only ever runs when an agent settles always has a completion time to write (`settleOutcome`,
+	// `$SA/src/agent-manager.ts:1399-1414`, sets it at `:1414` before the append). The consequence, and
+	// `reconstruct`'s note carries it in full: **`interrupted` is unreachable from 0.26.2 data** — an agent
+	// killed mid-run persists no entry at all, so it leaves **no row**, not a row labelled interrupted. So
+	// the entry below is the fixture's one interface-built entry (`running`, named in the fixture's `note`,
+	// same class as a missing `completedAt`), and the assertion after it takes **recorded bytes** — the real
+	// `steered` entry — and removes their `completedAt`. Recorded vs reconstructed, both halves.
+	it("an entry with no completedAt reads as interrupted", () => {
+		const rows = reconstruct({}, [entries.running]);
+		expect(Object.keys(rows)).toEqual([UNFINISHED]);
+		const row = rows[UNFINISHED]!;
+		expect(row.status).toBe("interrupted");
+		// The status is all the rule touches: what the agent was doing is still the row's own history,
+		// and `interrupted` is a status, not a flag — there is no duplicate `interrupted?: boolean` to
+		// keep in step with it.
+		expect(row.startedAt).toBe(1795322054641);
+		expect(row.completedAt).toBeUndefined();
+		expect(row.description).toBe("describe the work");
+		expect(row.handle).toBe("coder");
+		// And the label is not what decides on its own: the real `steered` entry, recorded bytes with its
+		// completion time removed, is interrupted too — `steered` is one of the three names in
+		// `$SA/src/types.ts:204` that is not a finish indicator, so with no `completedAt` the record says
+		// nothing about how this agent ended.
+		const stripped = reconstruct({}, [entry({ ...entries.steered.data, completedAt: undefined })])[STEERED]!;
+		expect(stripped.status).toBe("interrupted");
+	});
+
+	// The order the two signals are read in, pinned. A stored `completedAt` that is not a number is not the
+	// same thing as a missing one — `count` takes a finite number, and a stored entry is transcript content,
+	// so an older writer or a hand-edited session can hold anything in that field — and the entry's own
+	// terminal status is the extension's word for how the run ended. Reading the completion time first
+	// would take a real `status:"error"` (the one status with something to say, since it is the entry that
+	// carries an `error`) and report it as `interrupted`: a restart that never happened, standing in for the
+	// outcome, and losing it.
+	it("a terminal status survives a malformed completedAt", () => {
+		for (const status of ["completed", "error", "stopped", "aborted"]) {
+			const row = reconstruct({}, [entry({ ...entries.completedAgent.data, status, completedAt: "1795105170325" })])[FINISHED]!;
+			expect(row.status).toBe(status);
+			// The malformed timestamp is still not kept: the row holds no number it could not read.
+			expect(row.completedAt).toBeUndefined();
+		}
+		// The trade the order makes, said out loud rather than left to be rediscovered: a terminal status
+		// with no completion time at all keeps its label now too. The label is the better evidence either
+		// way, and nothing measured rides on the difference — 0 of the entries counted above are missing a
+		// `completedAt`, so no real entry is in this shape. An entry that says `completed` is not turned
+		// into a restart on the strength of a field the extension always writes.
+		expect(reconstruct({}, [entry({ ...entries.completedAgent.data, completedAt: undefined })])[FINISHED]!.status).toBe("completed");
+		// And `interrupted` still needs both halves missing: the same four fields minus the terminal word.
+		expect(reconstruct({}, [entry({ id: "no-status-no-time", type: "coder", status: "running", startedAt: 1 })])["no-status-no-time"]!.status).toBe("interrupted");
+	});
+
+	// The test that would have caught the rule this replaces. `entries.steered` is one of the 59 real
+	// entries off this machine's files (the fixture's `note` names its file), and all 59 look like this:
+	// `status:"steered"` stored next to a `completedAt` *and* a `result`, because the append at
+	// `$SA/src/index.ts:525` snapshots `record.status` at the moment of writing, when a steered agent's
+	// record still said `steered`. It settled and answered. Reading the label would call a quarter of a
+	// finished fleet `interrupted` — a restart that never happened, on agents that succeeded.
+	it("a steered entry that carries a completedAt and a result reads as completed, not interrupted", () => {
+		const row = reconstruct({}, [entries.steered])[STEERED]!;
+		expect(row.status).toBe("completed");
+		expect(row.completedAt).toBe(1795322094657);
+		expect(row.result).toBe("first line of the agent's report");
+	});
+
+	it("a reconstructed completed entry keeps completed, its result, its handle and its sessionFile", () => {
+		const row = reconstruct({}, [entries.completedAgent])[FINISHED]!;
+		// Whole-row equality, because what is *not* on a reconstructed row is the half a reader has to
+		// know: no `model`, no `usage`, no `durationMs`, no `toolUses`, no `isBackground` — the entry
+		// carries none of them, so a reopened fleet has no cost column until an agent runs again.
+		expect(row).toEqual({
+			id: FINISHED,
+			type: "coder",
+			description: "describe the work",
+			status: "completed",
+			depth: 1,
+			result: "first line of the agent's report",
+			startedAt: 1795104345375,
+			completedAt: 1795105170325,
+			sessionFile: "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-19T16-05-45-430Z_01a1f48e-8d56-7793-a8b3-00a630a97b0a.jsonl",
+			handle: "coder-3",
+			alias: "fix-31",
+		});
+		// `sessionFile` is the field the entry has and `outputFile` does not (decision 2 leaves
+		// `outputFile` off the row precisely because no source carries it): the agent's own pi session,
+		// which is what T46.6's drilldown will open after a reload. `handle`/`alias` ride on this entry
+		// and on no event, so a reopen is the only place they can come from. `worktreeLost` is in the
+		// entry and deliberately not on the row: absent from all 233 recorded entries, and nothing in
+		// T46.4 asks what worktree an agent's work died in.
+	});
+
+	it("the last entry for an id wins", () => {
+		const [stopped, completed] = entries.resumeChain as [Entry, Entry];
+		// Real bytes for one id with two entries: this agent was stopped, then resumed and finished, so
+		// the second entry is a different run with its own `startedAt`, its own `sessionFile` and its own
+		// answer. `$SA/src/agent-record-entry.ts:84-93`: "a resumed agent appends a new entry on each
+		// finish, so the last one wins".
+		const rows = reconstruct({}, entries.resumeChain);
+		expect(Object.keys(rows)).toEqual([RESUMED]);
+		const row = rows[RESUMED]!;
+		expect(row.status).toBe("completed");
+		expect(row.result).toBe("first line of the agent's report");
+		expect(row.startedAt).toBe(1794521177001);
+		expect(row.completedAt).toBe(1794523226736);
+		expect(row.sessionFile).toContain("01a1d1cc-1be4-70a9-b480-18bda91661df");
+		// Last wins over *terminal*, not in favour of it: the earlier entry says `completed` and the
+		// later one is the interface-built entry that never completed, so the row is `interrupted`. "Any
+		// terminal entry wins" would report the stopped first run as the last word on an agent that ran
+		// again after it, which is the mistake the extension's own reader refuses.
+		const revived = reconstruct({}, [completed, { ...entries.running, data: { ...entries.running.data, id: RESUMED } }]);
+		expect(Object.keys(revived)).toEqual([RESUMED]);
+		expect(revived[RESUMED]!.status).toBe("interrupted");
+		// And the first entry of the pair, alone, keeps its own terminal status: last-wins is not a rule
+		// that only reads the tail of the branch.
+		expect(reconstruct({}, [stopped, completed])[RESUMED]!.completedAt).toBe(1794523226736);
+	});
+
+	it("an entry missing a field the extension does not require is skipped, not thrown", () => {
+		// Both halves of what a stored entry can get wrong. A field the extension's own guard requires
+		// (`$SA/src/agent-record-entry.ts:80-81`: `id`, `type`, `status` strings and a `startedAt`
+		// number) means the entry is not one this build understands — an older or newer extension, or a
+		// hand-edited session — and it is *skipped*, because a reopen that threw on it would lose every
+		// agent in the conversation. A field the guard does not require is optional in the interface, so
+		// it lands as the row's own default.
+		const good = entries.completedAgent.data!;
+		// The unreadable ones carry an id of their own, and that is the point of it: sharing the good
+		// entry's id would make a *missed* skip rebuild the same row the last entry rebuilds anyway, so the
+		// assertion below could not tell a skipped entry from a read one. Its own id makes a missed skip an
+		// extra row. The two entries whose id *is* the defect keep it (`7`, then the empty string), and an
+		// entry with no data at all has no id to give.
+		const unreadable: Record<string, unknown>[] = [
+			{ ...good, id: "unreadable", startedAt: undefined },
+			{ ...good, id: "unreadable", startedAt: "yesterday" },
+			{ ...good, id: "unreadable", status: 42 },
+			{ ...good, id: 7 },
+			{ ...good, id: "" },
+			{ ...good, id: "unreadable", type: undefined },
+			{},
+		];
+		const rows = reconstruct({}, [
+			...unreadable.map(entry),
+			{ type: "custom", customType: "subagents:record" },
+			{ type: "custom", customType: "subagents:record", data: null },
+			{ type: "custom", customType: "subagents:record", data: "nope" },
+			{ type: "custom_message", customType: "subagents:record", data: good },
+			{ type: "custom", customType: "flypi-goal", data: good },
+			entries.completedAgent,
+		]);
+		expect(Object.keys(rows)).toEqual([FINISHED]);
+		// Optional fields absent, not guessed: only the four the guard requires.
+		const minimal = reconstruct({}, [entry({ id: "only-the-required-fields", type: "coder", status: "completed", startedAt: 1 })]);
+		const row = minimal["only-the-required-fields"]!;
+		// `completed`, not `interrupted`: this entry carries only the four fields the extension's guard
+		// requires, so it has no `completedAt`, but the status it does carry is a terminal word and that
+		// outranks the missing timestamp (see "a terminal status survives a malformed completedAt"). Same
+		// four fields with `running` in its place is the never-settled row:
+		expect(row.status).toBe("completed");
+		expect(reconstruct({}, [entry({ id: "running-and-no-time", type: "coder", status: "running", startedAt: 1 })])["running-and-no-time"]!.status).toBe("interrupted");
+		expect(row.type).toBe("coder");
+		expect(row.description).toBe("");
+		expect(row.result).toBeUndefined();
+		expect(row.error).toBeUndefined();
+		expect(row.completedAt).toBeUndefined();
+		expect(row.sessionFile).toBeUndefined();
+		expect(row.handle).toBeUndefined();
+		expect(row.alias).toBeUndefined();
+	});
+
+	it("an entry for a nested child never appears", () => {
+		// The honesty, since there is nothing to filter: this row asserts an absence the *writer* is
+		// responsible for. `$SA/src/index.ts:525` appends the entry only after
+		// `if (!isTopLevelAgent(record)) return;` at `:521`, and the one other append (`:2195`, a
+		// foreground resume) is reached only for a record that passed an `isTopLevelAgent` check at
+		// `:2117`. A nested or workflow child therefore never persists at all — under 0.26.2 it is
+		// announced on the live bus (see `reduceFleet`) and it is gone the moment the process is not — so
+		// a reopen shows top-level agents only. `reconstruct` filters nothing by depth and could not:
+		// `AgentRecordEntryData` (`$SA/src/agent-record-entry.ts:25-45`) has no `depth`, no
+		// `parentAgentId` and no `workflowId` to read.
+		const rows = reconstruct({}, [entries.completedAgent, entries.resumeChain[1]!, entries.steered, entries.error, entries.aborted]);
+		expect(Object.keys(rows)).toHaveLength(5);
+		for (const row of Object.values(rows)) {
+			expect(row.depth).toBe(1);
+			expect(row.parentAgentId).toBeUndefined();
+			expect(row.workflowId).toBeUndefined();
+		}
+		// And refused in the other direction: a stray `depth` on an entry is transcript content, not a
+		// field of this record. Reading it would invent a tree the extension never persisted; filtering
+		// on it would invent a rule its writer does not have. Same refusal either way — not read.
+		const stray = reconstruct({}, [entry({ ...entries.completedAgent.data, depth: 3, parentAgentId: "1cccd36f-2429-475", workflowId: "wf_b69b778d3ecf" })]);
+		const row = stray[FINISHED]!;
+		expect(row.depth).toBe(1);
+		expect(row.parentAgentId).toBeUndefined();
+		expect(row.workflowId).toBeUndefined();
+	});
+
+	// The precedence, chosen and pinned: **the live row wins outright**, and not one field of the entry
+	// is merged into it. `reconstruct` runs when a store is created for a conversation that already has
+	// a session, and a reload can re-create that store while the extension still lists the agent — so
+	// the two sources can describe the same id at once. The rows are what *this* process heard on the
+	// bus; the entry is the last thing a *previous* process wrote. Merging would rewrite a live row from
+	// stale bytes: the recorded `1126ec61-f442-4de` says `completed` with a finished result, and a resume
+	// of that agent that is still running would be reported as a finished agent holding the earlier
+	// run's answer. The miss this buys is real: a row an event minted first keeps no `sessionFile`,
+	// `handle` or `alias`, because those ride on the entry and on no event, so nothing puts them in later.
+	// It is the smaller of the two lies, and it is only paid on this order of arrival — seed a fresh store
+	// and the rows are empty, so every entry lands and precedence has nothing to refuse.
+	it("reconstruct leaves an existing live row alone", () => {
+		const live = reduceFleet({}, "subagents:started", { id: RESUMED, type: "coder", description: "describe the work" }, NOW);
+		const rows = reconstruct(live, [entries.completedAgent, ...entries.resumeChain]);
+		expect(rows[RESUMED]).toBe(live[RESUMED]);
+		expect(rows[RESUMED]!.status).toBe("running");
+		expect(rows[RESUMED]!.completedAt).toBeUndefined();
+		expect(rows[RESUMED]!.sessionFile).toBeUndefined();
+		// Per row, not per call: the ids nothing has a row for still land.
+		expect(Object.keys(rows).sort()).toEqual([FINISHED, RESUMED]);
+		expect(rows[FINISHED]!.status).toBe("completed");
+		// Nothing to add, and the caller's object comes back untouched — the same identity the store's
+		// push-skip is built on (decision 1).
+		expect(reconstruct(rows, [])).toBe(rows);
+		expect(reconstruct(rows, entries.resumeChain)).toBe(rows);
+	});
+
+	it("a stop/aborted entry stays stopped/aborted", () => {
+		// The downgrade must not sweep the terminal set: four of these rows read as `interrupted` would
+		// show a restart that never happened, on agents that were simply stopped.
+		expect(reconstruct({}, [entries.resumeChain[0]!])[RESUMED]!.status).toBe("stopped");
+		expect(reconstruct({}, [entries.aborted])[ABORTED]!.status).toBe("aborted");
+		expect(reconstruct({}, [entries.error])[FAILED]!.status).toBe("error");
+		expect(reconstruct({}, [entries.completedAgent])[FINISHED]!.status).toBe("completed");
+		// `error` is the one recorded entry with both a `result` and an `error`, and the result it stored
+		// is `""` — the row keeps no empty string for it, exactly as the reducer's `:completed` arm
+		// refuses one. The `error` text is all that agent has to say.
+		const failed = reconstruct({}, [entries.error])[FAILED]!;
+		expect(failed.result).toBeUndefined();
+		expect(failed.error).toBe("run hit the output token limit before producing any text");
+		expect(failed.alias).toBeUndefined();
+		// The predicate the rule is written in, both ways round.
+		for (const status of ["completed", "error", "stopped", "aborted"]) expect(isTerminalStatus(status)).toBe(true);
+		for (const status of ["running", "queued", "steered", "interrupted", "", 42, undefined, null]) expect(isTerminalStatus(status)).toBe(false);
+	});
+
+	// Both directions of the non-terminal half, pinned so nobody re-derives a status from a label again.
+	// `AgentRecord["status"]` (`$SA/src/types.ts:204`) admits seven names — `queued`, `running`,
+	// `completed`, `steered`, `aborted`, `stopped`, `error` — and three of them are not finish indicators;
+	// `hibernating` stands for a word no version admits (an entry from a newer extension), and `""` for a
+	// label worth nothing. With a completion time each is an agent that finished; without one each is the
+	// row that never did. The safe direction of the old rule is kept either way: an unrecognisable status
+	// can cost a row the word "finished" only when it also has no completion time, and nothing here ever
+	// invents a live agent. (`42` is absent from this list on purpose — the extension's own guard
+	// requires `status` to be a string, so a numeric one never reaches the rule; see the skip test.)
+	it("a non-terminal or unrecognised status follows the completion time, both ways round", () => {
+		for (const status of ["queued", "running", "steered", "hibernating", ""]) {
+			const data = { ...entries.completedAgent.data, status };
+			expect(reconstruct({}, [entry(data)])[FINISHED]!.status).toBe("completed");
+			expect(reconstruct({}, [entry({ ...data, completedAt: undefined })])[FINISHED]!.status).toBe("interrupted");
+		}
+	});
+
+	it("an entry whose id is inherited off Object.prototype still gets its row", () => {
+		// The gate that asks "does a live row already own this id?" is `hasOwnProperty`, not `rows[id]`:
+		// `rows["toString"]`, `rows["constructor"]` and `rows["__proto__"]` are all truthy off a plain
+		// object, and an entry's `id` is transcript content rather than a UUID minted by this process. A
+		// truthy gate would drop those agents from a reopen in silence. (The reducer's twin of this test
+		// refuses to *mint* off an inherited name; here minting is unconditional, so the rows are real
+		// and keyed as own properties, which is what `Object.keys` reads back.)
+		const rows = reconstruct({}, ["__proto__", "constructor", "toString"].map((id) => entry({ ...entries.completedAgent.data, id })));
+		expect(Object.keys(rows)).toEqual(["__proto__", "constructor", "toString"]);
+		for (const id of ["__proto__", "constructor", "toString"]) expect(rows[id]!.id).toBe(id);
 	});
 });

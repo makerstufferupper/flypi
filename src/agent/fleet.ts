@@ -6,8 +6,8 @@
  * below is rows in, rows out; `FleetStore` (`openFleet`, `closeFleet`, `installFleetBus`) owns the
  * subscription, the availability timer and the push. Neither writes anything to disk — decision 4,
  * because `subagents:disposed` names no agent (its payload is `{}`, `$SA/src/index.ts:1152`) and the
- * source a reload reconstructs from is the extension's own session entries, so a snapshot flushed on
- * teardown would be one nobody reads.
+ * source a reload reconstructs from is the extension's own session entries (`reconstruct` below), so a
+ * snapshot flushed on teardown would be one nobody reads.
  *
  * `$SA` = `~/.pi/agent/npm/node_modules/@tintinweb/pi-subagents`, read here at 0.26.2.
  */
@@ -16,8 +16,10 @@ import { flypiEventBus } from "./bus.ts";
 /**
  * What a row says an agent is doing. The four terminal names are the split at
  * `$SA/src/index.ts:514-515` (`error`/`stopped`/`aborted` are the failed ones). `interrupted` is not an
- * extension status: it is what a row reconstructed from a non-terminal persisted entry reads as, since
- * no live agent can back a row in a store that was just rebuilt (decision 6).
+ * extension status: it is what a row reconstructed from a persisted entry that carries **neither** a
+ * terminal status **nor** a `completedAt` reads as, since no live agent can back a row in a store that was
+ * just rebuilt (decision 6, as revised). 0.26.2's data never produces it — `reconstruct`'s note says why,
+ * and why that is the row's absence rather than this label.
  */
 export type FleetStatus = "running" | "completed" | "error" | "stopped" | "aborted" | "interrupted";
 
@@ -46,6 +48,14 @@ export interface FleetRow {
 	requestedThinking?: string;
 	handle?: string;
 	alias?: string;
+	/**
+	 * The agent's own persisted pi session, absent when it ran in memory (`rememberAgents` off or
+	 * `persist_session: false`). Like `handle`/`alias` this is on the persisted entry
+	 * (`$SA/src/agent-record-entry.ts:37-41`) and on **no** event, so a reconstructed row is the only place
+	 * it can come from — which is what leaves T46.6's drilldown with a target after a reload. `outputFile`
+	 * stays off the row for the opposite reason (decision 2): no source carries it at all.
+	 */
+	sessionFile?: string;
 	/**
 	 * The payload's `usage`, verbatim (`$SA/src/index.ts:616`): a pi `Usage` with its `cost`. Per message
 	 * while the agent runs; a completion payload overwrites it with the **lifetime** total, because `:usage`
@@ -77,11 +87,33 @@ const COMPACTED = "subagents:compacted";
 const DISPOSED = "subagents:disposed";
 const READY = "subagents:ready";
 
+/** What decision 6 calls terminal: the four statuses that mean no agent is working anymore. */
+type TerminalStatus = "completed" | "error" | "stopped" | "aborted";
+
 /** The statuses a completion payload may name (`$SA/src/types.ts:204` minus the live ones). */
-const FINAL_STATUSES: readonly FleetStatus[] = ["completed", "error", "stopped", "aborted"];
+const FINAL_STATUSES: readonly TerminalStatus[] = ["completed", "error", "stopped", "aborted"];
 
 function finalStatus(value: unknown): FleetStatus | undefined {
 	return FINAL_STATUSES.find((status) => status === value);
+}
+
+/**
+ * Whether a status names an agent that is finished — the four terminal names, the same four
+ * `FINAL_STATUSES` lists.
+ *
+ * `AgentRecord["status"]` admits seven (`$SA/src/types.ts:204`): these four plus `queued`, `running`
+ * and `steered`, so a persisted entry **can** carry a status outside this set — and, read off this
+ * machine's 233 `subagents:record` entries, routinely does: 59 of them say `steered`, each with a
+ * `completedAt` and a `result`, because the entry snapshots `record.status` as of the append
+ * (`$SA/src/index.ts:525`) and a steered agent's record said `steered` at that moment. That is why this
+ * predicate is **not** the whole of `reconstruct`'s status rule: three of the seven names are not finish
+ * indicators, so the completion time is what it asks first (`reconstruct`'s comment). What this predicate
+ * still decides is whether the entry's own word for how it ended is kept — and any string no version
+ * admits is the safe direction to be wrong about: it can cost a row the word "finished", never invent a
+ * live agent.
+ */
+export function isTerminalStatus(value: unknown): value is TerminalStatus {
+	return FINAL_STATUSES.some((status) => status === value);
 }
 
 function text(value: unknown): string | undefined {
@@ -233,6 +265,151 @@ export function reduceFleet(rows: Readonly<Record<string, FleetRow>>, channel: s
 
 	if (Object.keys(patch).length === 0) return rows;
 	return { ...rows, [id]: { ...row, ...patch } };
+}
+
+/**
+ * `customType` of the session entry a finished **top-level** agent leaves in the conversation — the
+ * extension's own words for it, and load-bearing (`$SA/src/agent-record-entry.ts:1-15,23`).
+ */
+const AGENT_RECORD_ENTRY = "subagents:record";
+
+/**
+ * The slice of a pi session entry `reconstruct` reads — plain structural data on purpose, so no pi type
+ * enters this file (as with `SubagentsSnapshot`: the schema belongs to `src/server/protocol.ts`) and a
+ * test can hand it a fixture. T46.4.4 hands it `session.sessionManager.getBranch()` with no conversion:
+ * pi's `SessionEntry[]` is structurally assignable to this, `CustomEntry` at
+ * `session-manager.d.ts:81-85` being one member of that union.
+ */
+export interface FleetSessionEntry {
+	type: string;
+	customType?: string;
+	data?: unknown;
+}
+
+/**
+ * Rebuild the finished fleet from the conversation's own session entries: rows in, rows out. This is
+ * what a store created for a conversation that already has a session is seeded with, so a reopen shows
+ * the fleet that finished here — and nothing else.
+ *
+ * The scan is `src/agent/goals.ts:149-155`'s, for `flypi-goal` entries: match `type`, match
+ * `customType`, read `data`, and **the last entry per id wins** — a resumed agent appends one entry per
+ * finish, so the tail of the branch is the run that answers (`$SA/src/agent-record-entry.ts:84-93`). An
+ * entry this build cannot read is skipped rather than thrown on, on the extension's own guard verbatim
+ * (`:80-81`: `id`, `type` and `status` strings and a `startedAt` number): an older or newer extension,
+ * or a hand-edited session, must not cost the conversation every agent it has.
+ *
+ * **Only top-level agents are ever in here, and no filter of ours puts them there.** The append sits
+ * behind `if (!isTopLevelAgent(record)) return;` (`$SA/src/index.ts:521`, appending at `:525`), and the
+ * one other append (`:2195`, a foreground resume) is reached only for a record that passed an
+ * `isTopLevelAgent` check at `:2117`. A nested or workflow child therefore **never persists at all** —
+ * under 0.26.2 its parent announces it on the live bus (`reduceFleet`'s note) and it is gone the moment
+ * this process is. So a reopen is a list of top-level agents with `depth` 1 each, because
+ * `AgentRecordEntryData` carries no `depth`, no `parentAgentId` and no `workflowId` (`:25-45`): there is
+ * nothing to filter on and nothing to build a tree from. A reader who assumes otherwise will report the
+ * extension's design as a bug, which is why T46.5's panel and T46.7's doc have to say this too.
+ *
+ * Precedence, and it is a choice: **a row the caller already has wins outright** and takes no field of
+ * the entry. A store can be re-created for a conversation the extension still lists agents in, and then
+ * the rows are what *this* process heard on the bus while an entry is the last thing a *previous*
+ * process wrote — and for a resumed agent, the entry describes the run before the one now going. Merging
+ * an entry into such a row would call a running agent finished with the earlier run's result. What
+ * refusing to merge costs is small but real: a row an event minted first keeps no `sessionFile`, `handle`
+ * or `alias`, because those ride on the entry and on no event, so nothing puts them in later — a live row
+ * reopens without its names. `hasOwnProperty` enforces the precedence, not `rows[id]`: an entry's id is
+ * transcript content, and `rows["toString"]` is truthy off any object.
+ *
+ * The resumed half of that collision has an outcome the precedence itself does not mention, and it is a
+ * documented limit rather than something this function could fix: a store re-created for a conversation
+ * whose agent is running **now** has heard no `:started` for it — that emit is once per run, at the run's
+ * start (`$SA/src/agent-manager.ts:1445`, `startResume` calling `onStart`), so it is behind this store's
+ * creation — while the resumed run appends its own entry only when it settles. The entry the new store
+ * reads is therefore the **previous** run's, and the row it seeds says `completed`, with that run's
+ * `result` and that run's `completedAt`, about an agent still going: **stale by one run**, and it stays
+ * stale until this run settles. A fresh spawn in the same position has no entry yet, so it gets no row at
+ * all. Neither is distinguishable from a genuinely finished agent off the record alone, so T46.5's panel
+ * and T46.7's doc inherit this in words, not as a bug to find later.
+ *
+ * What a reconstructed row cannot have is the other half of decision 2's trade, and it is most of the
+ * row: no `model`, no `usage` (so no cost), no `durationMs`, no `toolUses`, no `isBackground`, no
+ * `steeredAt` — none is a field of the entry, and `:disposed` names no agent (decision 4), so nothing
+ * else reconstructs them either. A reopened fleet has no cost column until an agent runs again. The
+ * entry's own `worktreeLost` (`:44`) is deliberately not on the row: absent from all 233 entries read
+ * off this machine, and nothing in T46.4 asks what worktree an agent's work died in.
+ *
+ * shortcut: this re-implements the extension's own reader because there is no public path to it —
+ * `$SA/src/index.ts:22` imports `findAgentRecordEntry` and `:281` re-exports workflow names only, while
+ * `$SA/package.json` has no `exports` and no `main`. Pinned at `$SA` **0.26.2**; upgrade this to a call
+ * when the extension exports it (T46.7's upstream ask).
+ */
+export function reconstruct(rows: Readonly<Record<string, FleetRow>>, entries: readonly FleetSessionEntry[]): Record<string, FleetRow> {
+	let next: Record<string, FleetRow> | undefined;
+	// Forward, so a later entry for an id overwrites the earlier one: that overwrite *is* last-wins, and
+	// reversing this loop is the mutation that costs "the last entry for an id wins" its green.
+	for (const item of entries) {
+		if (!item || item.type !== "custom" || item.customType !== AGENT_RECORD_ENTRY) continue;
+		const entry = asRecord(item.data);
+		if (typeof entry.id !== "string" || entry.id === "" || typeof entry.type !== "string" || typeof entry.status !== "string" || typeof entry.startedAt !== "number") continue;
+		// `entry` is the record inside the envelope, `item` is the envelope.
+		const id = entry.id;
+		if (Object.prototype.hasOwnProperty.call(rows, id)) continue;
+		const completedAt = count(entry.completedAt);
+		const row: FleetRow = {
+			id,
+			type: entry.type,
+			description: text(entry.description) ?? "",
+			// Decision 6 **as revised**, and read in this order. A terminal status passes through first
+			// (`completed`/`error`/`stopped`/`aborted`): it is the extension's own word for how the run ended,
+			// and it outranks the completion time, because a stored `completedAt` this build cannot read
+			// (`count` takes a finite number, and a stored entry is transcript content) must not turn a run the
+			// record itself calls `error` into a restart that never happened. Then a `completedAt` that reads
+			// → `completed`: the append *is* the settle path (`$SA/src/index.ts:525`, and the second append site
+			// `:2195`, a foreground resume), so the agent finished whatever the label says — `queued`,
+			// `running`, `steered`, a word no version admits all describe a settled agent here. No
+			// `FleetStatus` was added and no raw status kept: the row reports what the panel can act on, and
+			// `completed` versus `steered` is not a distinction with an action behind it. Only a record that
+			// says neither — no terminal word, no completion time — is `interrupted`.
+			//
+			// The evidence is this machine's 233 `subagents:record` entries — 167 `completed`, 59 `steered`,
+			// 4 `stopped`, 2 `error`, 1 `aborted`, 0 `running` — and **every one of the 59 `steered` carries a
+			// `completedAt` and a `result`**, because `:525` snapshots `record.status` at the moment of the
+			// append while a steered agent's record still said `steered`. `AgentRecord["status"]`
+			// (`$SA/src/types.ts:204`) admits seven names, so a label is not a finish indicator. **Upstream
+			// finding:** a settled record can persist `status:"steered"` alongside `completedAt` and a
+			// `result`, so `status` alone cannot answer "did it finish". `.scratch/plans/t46-4-plan.md`
+			// decision 6 carries it as a T46.7 upstream ask; `.scratch/TASKS.md` still owes it the ledger line.
+			//
+			// Which leaves **`interrupted` unreachable from 0.26.2 data** — a documented limit, not a bug to
+			// fix here. `settleOutcome` (`$SA/src/agent-manager.ts:1399-1414`) writes
+			// `record.completedAt ??= Date.now()` at `:1414` — *before* the `onComplete` callback that appends
+			// the entry at `$SA/src/index.ts:525` — and `failResume` does the same at `:1423`, so **every entry
+			// that exists carries a completion time**: 0 of the entries counted above lack one, and a re-read
+			// on 2026-11-22 found 237 of them (four more, agents having finished since) with the same 0 short
+			// of one. An agent killed mid-run never reaches `settleOutcome`, so it never reaches `:525`: it
+			// persists **no entry at all** and so produces **no row** on reopen. The doc's "say *interrupted by
+			// restart* rather than leave a spinner" is satisfied by that absence, not by a label — no spinner
+			// because no row — so T46.5's panel must not build a state for it and T46.7's doc must say so in
+			// words rather than promise a status the record cannot carry.
+			//
+			// The direction the old rule was wrong in stays safe: an unrecognisable status costs a row the
+			// word "finished" only when the record holds no terminal word *and* no completion time, and nothing
+			// here ever invents a live agent.
+			status: isTerminalStatus(entry.status) ? entry.status : completedAt !== undefined ? "completed" : "interrupted",
+			depth: 1,
+			startedAt: entry.startedAt,
+			completedAt,
+			// Read by type, as the reducer reads a payload: a stored entry can carry `""` — the recorded
+			// `error` entry does, for `result` — and the row keeps no empty string for it.
+			result: text(entry.result),
+			error: text(entry.error),
+			sessionFile: text(entry.sessionFile),
+			handle: text(entry.handle),
+			alias: text(entry.alias),
+		};
+		next = { ...(next ?? rows), [id]: row };
+	}
+	// The identity discipline `reduceFleet` keeps (decision 1): nothing to add, the caller's object comes
+	// back, and the store has one less reason to push.
+	return next ?? rows;
 }
 
 /** Whether pi-subagents answers on this conversation at all (decision 7, `$SA/docs/rpc.md:374-376`). */

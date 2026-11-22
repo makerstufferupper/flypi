@@ -1,0 +1,134 @@
+{
+ "completedAgent": {
+  "type": "custom",
+  "customType": "subagents:record",
+  "data": {
+   "id": "0b20fe8c-f8ad-45d",
+   "type": "coder",
+   "description": "describe the work",
+   "status": "completed",
+   "result": "first line of the agent's report",
+   "startedAt": 1795104345375,
+   "completedAt": 1795105170325,
+   "sessionFile": "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-19T16-05-45-430Z_01a1f48e-8d56-7793-a8b3-00a630a97b0a.jsonl",
+   "handle": "coder-3",
+   "alias": "fix-31"
+  },
+  "id": "ecd2d3fe",
+  "parentId": "e8637b57",
+  "timestamp": "2026-11-19T16:19:30.325Z"
+ },
+ "resumeChain": [
+  {
+   "type": "custom",
+   "customType": "subagents:record",
+   "data": {
+    "id": "1126ec61-f442-4de",
+    "type": "coder",
+    "description": "describe the work",
+    "status": "stopped",
+    "result": "first line of the agent's report",
+    "startedAt": 1794519477851,
+    "completedAt": 1794520264867,
+    "sessionFile": "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-12T21-37-57-903Z_01a1d1b2-2e8f-757a-8417-4896d2cff6b9.jsonl",
+    "handle": "coder",
+    "alias": "t25-goal-phase"
+   },
+   "id": "5148a259",
+   "parentId": "904924f6",
+   "timestamp": "2026-11-12T21:51:04.871Z"
+  },
+  {
+   "type": "custom",
+   "customType": "subagents:record",
+   "data": {
+    "id": "1126ec61-f442-4de",
+    "type": "coder",
+    "description": "describe the work",
+    "status": "completed",
+    "result": "first line of the agent's report",
+    "startedAt": 1794521177001,
+    "completedAt": 1794523226736,
+    "sessionFile": "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-12T22-06-17-060Z_01a1d1cc-1be4-70a9-b480-18bda91661df.jsonl",
+    "handle": "coder",
+    "alias": "t25-goal-phase"
+   },
+   "id": "fcf47d0c",
+   "parentId": "dc704cd0",
+   "timestamp": "2026-11-12T22:40:26.736Z"
+  }
+ ],
+ "steered": {
+  "type": "custom",
+  "customType": "subagents:record",
+  "data": {
+   "id": "872796c9-3a23-4ca",
+   "type": "general-purpose",
+   "description": "describe the work",
+   "status": "steered",
+   "result": "first line of the agent's report",
+   "startedAt": 1795322054641,
+   "completedAt": 1795322094657,
+   "sessionFile": "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-22T04-34-14-690Z_01a20188-8822-7605-83ce-195cb9a5d7c5.jsonl",
+   "handle": "general-purpose"
+  },
+  "id": "89d5aa4d",
+  "parentId": "fd621f24",
+  "timestamp": "2026-11-22T04:34:54.658Z"
+ },
+ "error": {
+  "type": "custom",
+  "customType": "subagents:record",
+  "data": {
+   "id": "9287d557-46a9-4a4",
+   "type": "scout",
+   "description": "describe the work",
+   "status": "error",
+   "result": "",
+   "error": "run hit the output token limit before producing any text",
+   "startedAt": 1794510181892,
+   "completedAt": 1794510484504,
+   "sessionFile": "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-12T19-03-01-948Z_01a1d124-563c-72c3-a226-b77fc6cfb3bb.jsonl",
+   "handle": "scout"
+  },
+  "id": "a83cb4e1",
+  "parentId": "3cd7c1ce",
+  "timestamp": "2026-11-12T19:08:04.505Z"
+ },
+ "aborted": {
+  "type": "custom",
+  "customType": "subagents:record",
+  "data": {
+   "id": "523921b2-a0f2-486",
+   "type": "coder",
+   "description": "describe the work",
+   "status": "aborted",
+   "result": "first line of the agent's report",
+   "startedAt": 1794792404769,
+   "completedAt": 1794792983730,
+   "sessionFile": "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-16T01-26-44-838Z_01a1e1f6-b766-76be-b632-56ff0a9f8367.jsonl",
+   "handle": "coder",
+   "alias": "t35-1"
+  },
+  "id": "77551cba",
+  "parentId": "44350ccf",
+  "timestamp": "2026-11-16T01:36:23.731Z"
+ },
+ "running": {
+  "type": "custom",
+  "customType": "subagents:record",
+  "data": {
+   "id": "6e0a2c1f-9b47-4a0",
+   "type": "coder",
+   "description": "describe the work",
+   "status": "running",
+   "startedAt": 1795322054641,
+   "sessionFile": "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-22T04-31-11-067Z_01a20185-bada-7605-83ce-195bbda9422e.jsonl",
+   "handle": "coder"
+  },
+  "id": "0f3c1a72",
+  "parentId": "6b8d41e0",
+  "timestamp": "2026-11-22T04:34:14.641Z"
+ },
+ "note": "Every entry here is a **real** `subagents:record` entry read off this machine's own session files under\n~/.pi/agent/sessions — recorded bytes, not written ones. Exactly two kinds of byte have then been\n**replaced**, for one reason: this repository is public. Every `description` and every `result` is now a\nplaceholder (\"describe the work\", \"first line of the agent's report\"), and every `sessionFile` sits under\n/home/operator/.pi/agent/sessions/--home-operator-ws-project--/, still pi's own double-dash encoding of a\nworkspace path with the recorded file name kept — that directory form is what the field means, so it\nstayed. These are therefore not synthetic entries: they are the recorded records with their content taken\nout, and a reader should read the placeholders as placeholders rather than as data.\n\nEverything else is the recorded value verbatim, and that is what every assertion here reads: every `id`,\n`type`, `status`, `startedAt`, `completedAt` and envelope `timestamp`, every `handle` and `alias`, the\n`error` text (the extension's own string, not an agent's), and the presence or absence of `result`,\n`error`, `completedAt` and `alias`. The one `result` stored as `\"\"` (`error`) stays `\"\"`: an empty field\nis a shape, not content. The envelope's `id`, `parentId` and `timestamp` are pi's, `data` is the\nextension's, and its field list is `AgentRecordEntryData` verbatim —\n$SA/src/agent-record-entry.ts:25-45. Nothing reads the envelope's `id`: rows are keyed off `data.id`,\nwhich is the agent id and a different string.\n\nA real stored `result` runs to a few kB (`completedAgent` is the one entry whose recorded result was\nwhole). Nothing in T46.4.3 reads past the start of a result, and four kB of another agent's report would\nbury the assertion — the placeholder settles that and the reason above at once.\n\nWhere each came from, in order: files under this machine's ~/.pi/agent/sessions, whose workspace\ndirectory names are replaced along with the paths inside `data`, so only the file name is recorded —\n- `completedAgent` — 2026-11-19T15-23-28-292Z_01a1f467-....jsonl\n- `resumeChain` — 2026-11-12T21-51-39-743Z_01a1d1be-....jsonl, the first TWO of the four entries that\n  file holds for the one id `1126ec61-f442-4de`, in file order. This is a resume in recorded bytes: the\n  agent was stopped, then resumed and finished, so the same id carries a `stopped` entry and a later\n  `completed` one with its own `startedAt` and a different `sessionFile`.\n  $SA/src/agent-record-entry.ts:84-93 says the later one is the answer (\"a resumed agent appends a new\n  entry on each finish, so the last one wins\").\n- `steered` — 2026-11-22T04-31-11-067Z_01a20185-....jsonl\n- `error` — 2026-10-31T00-17-48-762Z_01a18f51-....jsonl\n- `aborted` — 2026-11-16T01-12-20-262Z_01a1e1e9-....jsonl\n\n`running` is **the one entry here that is not read off disk**, and that is the finding, not a gap in\nthe search: across the 233 `subagents:record` entries in this machine's session files the statuses are\ncompleted 167, steered 59, stopped 4, error 2, aborted 1 — no `running` and no `queued` at all, and no\n`worktreeLost` on any of them (it is `|| undefined` at $SA/src/agent-record-entry.ts:73, so a live\nsession file simply omits the key). The reason is where the append happens: $SA/src/index.ts:525 sits\n*after* `if (!isTopLevelAgent(record)) return;` at :521 and runs when an agent settles, so a running\nagent has no entry and a nested or workflow child never gets one either. `running` is therefore the\nshape decision 6 defends against rather than one it can record — built from the interface above, with\nthe same field list, at $SA 0.26.2. Its `startedAt` is the `steered` entry's recorded `startedAt`, its `sessionFile` is the\nrecorded name of the session file `steered` was read out of, and its `handle` is one recorded elsewhere on this machine\n(`resumeChain` and `aborted` carry the same `coder`): **lifted from real bytes, not invented**, so a reader does not mistake\nthem for measurements of an agent that was actually running. Only the combination is, and the `id` with it — no session file\non this machine holds an entry with `id:6e0a2c1f-9b47-4a0`.\n\nThose counts, and the **0** entries carrying no `completedAt`, are measured over the recorded files and\nare numbers rather than text: the substitution above leaves them where they were.\n\nNone of these entries has a `depth`, `parentAgentId` or `workflowId`, because `AgentRecordEntryData`\nhas no such field: a reopen cannot show a tree, only the top-level agents."
+}
