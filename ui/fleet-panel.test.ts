@@ -667,6 +667,12 @@ describe("opening a subagent's transcript", () => {
 	// The phone has no second pane and no horizontal scroll (`ui/app.css`: the fleet box wraps, it does not
 	// scroll sideways). The region stays inside the row it belongs to — the element that wrap rule covers —
 	// rather than escaping the panel as an overlay the 390 px sheet cannot hold.
+	//
+	// What a unit test can say about the phone ceiling, and what it cannot: happy-dom lays nothing out, so no
+	// number of pixels here proves that `max-height` stopped clipping. What it can pin is the **premise the CSS
+	// rule is written against** — the open detail is a descendant of the `ul.fleet` that carries the ceiling, so
+	// the one `.fleet:has(.fleet-transcript)` rule in `ui/app.css` reaches the box that needs to grow. The clip
+	// itself is a live-layout fact and lives in `.scratch/live/`.
 	it("renders the transcript inside its own row, inside the fleet box", async () => {
 		const transport = await mountFleet(available(tree));
 		fireEvent.click(openButton("p")!);
@@ -676,10 +682,16 @@ describe("opening a subagent's transcript", () => {
 		expect(li("p")!.contains(open)).toBe(true);
 		expect(section()!.contains(open)).toBe(true);
 		expect(open.closest("[data-agent]")?.getAttribute("data-agent")).toBe("p");
+		// The scroller whose ceiling the phone rule lifts while a detail is open.
+		expect(open.closest("[data-role='fleet']")?.tagName).toBe("UL");
 	});
 
-	// The conversation's own renderer, so a transcript reads like the chat: role, price, markdown. This is what
-	// says it is not a second layout — the selectors are the chat's (`ui/app.test.ts:145,671`).
+	// The conversation's own renderer, so a transcript reads like the chat: role, price, markdown. This says
+	// it is not a second layout — the selectors are the chat's (`ui/app.test.ts:145,671`) — and the price is the
+	// chat's too **when there is one**. A zero is not: the row directly above the detail refuses to price a zero
+	// (`priced()` in `ui/lib/fleet-view.ts`, T46.5.5), and `.0000` one line below a row that says nothing was
+	// charged was the inconsistency live L4 named. `formatUsage` itself is untouched — the conversation view
+	// printing `$0.0000` is a decision of its own.
 	it("lays the entries out with the conversation's message markup", async () => {
 		const transport = await mountFleet(available(tree));
 		fireEvent.click(openButton("p")!);
@@ -693,6 +705,44 @@ describe("opening a subagent's transcript", () => {
 		expect(message.querySelector(".role")?.textContent).toBe("assistant");
 		expect(message.querySelector(".markdown strong")?.textContent).toBe("four");
 		expect(message.querySelector('[data-role="usage"]')).toBeTruthy();
+	});
+
+	it.each([
+		// [what the provider charged, what the entry's usage span says] — a charged run keeps `formatUsage`'s
+		// words byte for byte; an unpriced one keeps the tokens and drops the price, as its row does.
+		[0, "1.2k in / 34 out"],
+		[0.0234, "1.2k in / 34 out · $0.0234"],
+	] as const)("prices a child's entry the way its row is priced, for a cost of %s", async (cost, expected) => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+		const usage = { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, totalTokens: 1234, cost };
+		await answer(transport, transcriptReads(transport).at(-1)!.requestId!, {
+			ok: true,
+			agentId: "p",
+			entries: [{ role: "assistant", blocks: [{ kind: "text", text: "done" }], usage }],
+		});
+		expect(region("p")!.querySelector('[data-role="usage"]')?.textContent).toBe(expected);
+	});
+
+	// Live L4(b): the server ships a child's thinking and tool blocks and the page's message renderer draws text
+	// and image, so a row that reads `6 tool uses` opens a list with no tool calls in it. The reason has to be on
+	// the screen, or "the child did nothing" and "this view does not show it" look identical.
+	it("says what the transcript does not show, beside the entries it does show", async () => {
+		const transport = await mountFleet(available({ p: row({ id: "p" }), q: row({ id: "q" }) }));
+		for (const id of ["p", "q"]) {
+			fireEvent.click(openButton(id)!);
+			await tick();
+		}
+		const [first, second] = transcriptReads(transport);
+		await answer(transport, first!.requestId!, { ok: true, agentId: "p", entries: said("four files, no tests") });
+		await answer(transport, second!.requestId!, { ok: false, agentId: "q", reason: "unreadable" });
+
+		const open = region("p")!.textContent ?? "";
+		expect(open).toContain("thinking and tool calls are not shown here");
+		expect(open).toContain("four files, no tests"); // the caption is with the entries, not instead of them
+		// A refusal explains a **different** absence, so it does not borrow this sentence.
+		expect(region("q")!.textContent).not.toContain("not shown here");
 	});
 });
 

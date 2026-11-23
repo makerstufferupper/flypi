@@ -7,7 +7,8 @@
  *
  * 1. **The path never comes from the client, and never goes back to it.** The server resolves
  *    agent id → that conversation's fleet row → the row's `sessionFile`. A request that carries a path of its
- *    own is answered from the store all the same, and the reply carries no path field — asserted on the
+ *    own is **refused by the command schema** (T46.6.5 — `additionalProperties: false`) rather than answered from
+ *    the store with the field still on it, and the reply carries no path field — asserted on the
  *    **serialised frame**, not on the type, because the type is not what the browser parses.
  * 2. **Redaction at the exit.** A child transcript was never driven by a flypi turn, so it never met
  *    `redactSecrets` on ingest (`src/agent/turn.ts:81` is per-turn). The redaction tests therefore open a
@@ -346,29 +347,32 @@ describe("the subagentTranscript wire — no path in, no path out, redaction at 
 					HEADER,
 					messageEntry("p1", null, { role: "user", content: [{ type: "text", text: "PLANTED-FROM-REQUEST" }] }),
 				]);
-				// A page has no path to name; sending one anyway changes nothing, because the extra field is not
-				// what the server opens — the row's own `sessionFile` is.
+				// A page has no path to name, and one it invents is **refused at the frame** (T46.6.5): all three subagent
+			// command schemas are `additionalProperties: false`, so the field never reaches a read that might open it.
+			// Before that closure this frame parsed and rode through to `registry.subagentTranscript` — nothing leaked
+			// only because the read resolves the path from the store, which is the reviewer's mutation (b).
 				client.send({ type: "subagentTranscript", conversationId: conversation.id, agentId: "agent-1", sessionFile: planted, requestId: "t3" } as unknown as ClientCommand);
-				const hijacked = await client.for("t3");
-				expect((hijacked as { subagentTranscript?: { entries?: unknown[] } }).subagentTranscript!.entries).toEqual(expectedMessages(MARK));
-				// A row with no transcript, asked with a path, is still `no-transcript` rather than an open.
+				// A row with no transcript, and an id this fleet does not have, are still answered — from the store, with
+				// no path on the command to be tempted by.
 				h.registry.get(conversation.id).fleet.seed([recordEntry("agent-nofile")]);
-				client.send({ type: "subagentTranscript", conversationId: conversation.id, agentId: "agent-nofile", sessionFile: planted, requestId: "t4" } as unknown as ClientCommand);
+				client.send({ type: "subagentTranscript", conversationId: conversation.id, agentId: "agent-nofile", requestId: "t4" });
 				expect(await client.for("t4")).toMatchObject({ subagentTranscript: { ok: false, agentId: "agent-nofile", reason: "no-transcript" } });
-				// An id this conversation's fleet does not have, asked with a path that does exist: the id decides,
-				// and the file the page named is never opened.
-				client.send({ type: "subagentTranscript", conversationId: conversation.id, agentId: "nope", sessionFile: planted, requestId: "t2" } as unknown as ClientCommand);
+				client.send({ type: "subagentTranscript", conversationId: conversation.id, agentId: "nope", requestId: "t2" });
 				expect(await client.for("t2")).toMatchObject({ type: "result", subagentTranscript: { ok: false, agentId: "nope", reason: "unknown-agent" } });
 
+				// The clean read of the same row still answers, so what refused the frame above is the invented field and
+				// nothing else — and its entries are the store's file, not the one the client named.
 				client.send({ type: "subagentTranscript", conversationId: conversation.id, agentId: "agent-1", requestId: "t1" });
 				const frame = await client.for("t1");
 				expect(frame).toMatchObject({ type: "result", requestId: "t1", subagentTranscript: { ok: true, agentId: "agent-1" } });
 				expect((frame as { subagentTranscript?: { entries?: unknown[] } }).subagentTranscript!.entries).toEqual(expectedMessages(MARK));
 
 				const wire = client.raw();
+				expect(wire).toContain('"type":"error"'); // the invented field refused…
+				expect(wire).not.toContain('"requestId":"t3"'); // …and nothing ever answered under its request id
 				expect(wire).toContain(MARK);
 				expect(wire).not.toContain(SECRET);
-				expect(wire).not.toContain("PLANTED-FROM-REQUEST");
+				expect(wire).not.toContain("PLANTED-FROM-REQUEST"); // the file it named was never opened
 				expect(wire).not.toContain(file);
 				expect(wire).not.toContain(planted);
 				expect(wire).not.toContain(h.root);

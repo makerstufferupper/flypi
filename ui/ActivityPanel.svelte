@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { FlypiAppState } from "./lib/app-state.svelte.ts";
 	import { FollowNewest } from "./lib/follow.ts";
-	import { controlBusy, controlLine, fleetGroups, fleetNodeKey, fleetRowText, openable, steerSendable, transcriptLine, workflowLine, type FleetNode } from "./lib/fleet-view.ts";
+	import { controlBusy, controlLine, fleetGroups, fleetNodeKey, fleetRowText, openable, steerSendable, transcriptLine, transcriptUsageText, workflowLine, TRANSCRIPT_OMITS, type FleetNode } from "./lib/fleet-view.ts";
 	import { formatCache, type RenderedMessage, type Transcript, type ToolCard } from "../src/shared/transcript.ts";
 	import { nextPhase, type GoalAction, type GoalPhase } from "../src/shared/goal-phase.ts";
 	import type { TaskItem, TaskStatus } from "../src/agent/goals.ts";
@@ -295,10 +295,14 @@
 				{#if line}
 					<p class="fleet-transcript-line" data-role="transcript-line">{line}</p>
 				{:else}
+					<!-- What the entries leave out, on the screen rather than only in a comment (`TRANSCRIPT_OMITS`).
+					     Static, and unconditional inside a block that already rendered: a failure line above explains a
+					     different absence and does not carry this one. -->
+					<p class="fleet-transcript-note" data-role="transcript-note">{TRANSCRIPT_OMITS}</p>
 					<ol class="fleet-transcript-list" data-role="transcript-entries">
 						{#each read.entries as message}
 							<li class="msg" data-role={message.role}>
-								<MessageBody {message} />
+								<MessageBody {message} usageText={transcriptUsageText(message.usage)} />
 							</li>
 						{/each}
 					</ol>

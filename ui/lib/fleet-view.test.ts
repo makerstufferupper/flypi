@@ -18,12 +18,13 @@ import {
 	controlLine,
 	openable,
 	transcriptLine,
+	transcriptUsageText,
 	workflowLine,
 	type FleetNode,
 	type FleetTranscriptRead,
 } from "./fleet-view.ts";
 import type { FleetRow, SubagentsSnapshot } from "../../src/server/protocol.ts";
-import type { RenderedMessage } from "../../src/shared/transcript.ts";
+import { formatUsage, type RenderedMessage, type RenderedUsage } from "../../src/shared/transcript.ts";
 
 const noControl = "a nested or workflow agent cannot be steered or stopped by the host";
 const noTranscript = "a nested or workflow agent keeps no transcript of its own";
@@ -429,6 +430,47 @@ describe("fleetNodeKey", () => {
 		const nodes = fleetGroups(
 			snapshot({ m1: row({ id: "m1", workflowId: "a", startedAt: 1 }), a: row({ id: "a", startedAt: 2 }) }),
 		);
+		nodes.map(fleetNodeKey);
+		nodes.map(fleetNodeKey);
 		expect(nodes.map(fleetNodeKey)).toEqual(["wf:a", "a"]);
+	});
+});
+
+/**
+ * The price line of one transcript entry (T46.6.5): the row's `priced()` rule and no other.
+ *
+ * The row above an open transcript prints no `$` for a zero (T46.5.5) while the entry under it printed
+ * `$0.0000` (live L4), so the detail contradicted its own row one line apart. The two arms here are a price —
+ * byte for byte what `formatUsage` says, which is the assertion that keeps the two from drifting — and no price,
+ * the token segments with nothing dangling after them. `formatUsage` itself is **not** changed: a conversation
+ * message that says `$0.0000` is that view's own decision.
+ */
+describe("transcriptUsageText", () => {
+	const usage = (over: Partial<RenderedUsage> = {}): RenderedUsage => ({
+		input: 1200,
+		output: 34,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 1234,
+		cost: 0,
+		...over,
+	});
+
+	it("says nothing about money for a run the provider did not price", () => {
+		expect(transcriptUsageText(usage())).toBe("1.2k in / 34 out");
+		expect(transcriptUsageText(usage({ cacheRead: 4400 }))).toBe("1.2k in / 34 out / 4.4k cached");
+		// A provider that reported no usage at all has no line, and an entry has no `usage` field to build one from.
+		expect(transcriptUsageText(undefined)).toBeUndefined();
+		// The same three "unpriced" shapes the row refuses, and for the same reason: a number that is not a
+		// measurement is not a price the operator can act on.
+		for (const cost of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(transcriptUsageText(usage({ cost })), String(cost)).toBe("1.2k in / 34 out");
+		}
+	});
+
+	it("says what a priced run cost, in the conversation's own words", () => {
+		const priced = usage({ cost: 0.0234, cacheRead: 4400 });
+		expect(transcriptUsageText(priced)).toBe(formatUsage(priced));
+		expect(transcriptUsageText(priced)).toBe("1.2k in / 34 out / 4.4k cached · $0.0234");
 	});
 });

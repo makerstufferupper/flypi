@@ -418,8 +418,9 @@ export class SessionRegistry {
 	 * refuses every child path — children are persisted under `<agentDir>/sessions/--data--/`, not in flypi's own
 	 * sessions dir — and widening it would loosen the guard that protects the *client*-supplied case
 	 * (`switchSession`, `deleteSession`). That is a different threat from this one: no part of this path came off
-	 * the wire, and a request that names a path anyway is not a shape the schema has (`SubagentTranscriptCommand`,
-	 * `src/server/protocol.ts`).
+	 * the wire, and a request that names a path anyway is not a shape the schema has — `SubagentTranscriptCommand`
+	 * is `additionalProperties: false`, which is what T46.6.5 closed so such a frame is refused by the parser
+	 * instead of reaching this method with the field on it (`src/server/protocol.ts`).
 	 *
 	 * What still bounds the read, in order: the id must name a row of **this** conversation's fleet store; the
 	 * row's `sessionFile` must resolve inside `paths.root`, flypi's own tree, which is the invariant

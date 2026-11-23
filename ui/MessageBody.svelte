@@ -14,12 +14,18 @@
 	import { renderMarkdown } from "../src/shared/markdown.ts";
 	import { spoken } from "./lib/blocks.ts";
 
-	let { message }: { message: RenderedMessage } = $props();
+	/**
+	 * `usageText` overrides the price line, and nothing else. There for one caller: the fleet's transcript, which
+	 * prices a zero the way the row above it does — no `$` at all (`transcriptUsageText`,
+	 * `ui/lib/fleet-view.ts`) — while the conversation keeps `formatUsage`'s always-priced line. The default is
+	 * `formatUsage`, so every other message on the page is unaffected.
+	 */
+	let { message, usageText }: { message: RenderedMessage; usageText?: string } = $props();
 </script>
 
 <span class="role">{message.role}</span>
 {#if message.usage}
-	<span class="usage" data-role="usage">{formatUsage(message.usage)}</span>
+	<span class="usage" data-role="usage">{usageText ?? formatUsage(message.usage)}</span>
 {/if}
 {#each spoken(message.blocks) as block}
 	{#if block.kind === "text"}

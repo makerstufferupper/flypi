@@ -235,6 +235,9 @@ details.thinking summary { cursor: pointer; color: var(--muted); font-size: 12px
    from pushing the 390px sheet sideways — the same reason `.tasks li` and `.fleet li` carry it. */
 .fleet-transcript { margin: 0.2rem 0 0.3rem; padding-left: 0.9rem; }
 .fleet-transcript-line { margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+/* What the entries leave out (`TRANSCRIPT_OMITS` in `ui/lib/fleet-view.ts`): the same 11.5px muted line as the
+   row's own reasons, above the entries rather than below them — it is read before the list, not after. */
+.fleet-transcript-note { margin: 0 0 0.15rem; color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
 .fleet-transcript-list { list-style: none; margin: 0; padding: 0; }
 .fleet-transcript .msg { padding: 0.25rem 0; }
 .fleet-transcript .markdown { font-size: 12.5px; }
@@ -495,6 +498,16 @@ details.thinking summary { cursor: pointer; color: var(--muted); font-size: 12px
 	.tasks { max-height: min(16dvh, 6rem); }
 	/* The fleet gets the phone's tighter ceiling too — same scroller, same reason (#105). */
 	.fleet { max-height: min(16dvh, 6rem); }
+	/* …but the ceiling is for a list of one-line rows, and an opened transcript is not one. At 390×844 the box is
+	   96 px and one four-entry child transcript measured 208 px of its own, so the detail was clipped to about a
+	   line and a half and the operator dragged a 442 px column around in a 96 px window to read what a child did
+	   (T46.6 live L4(a): fix-then-ship on the phone, 270 px on the desktop judged usable — hence this rule inside
+	   the phone block only). The fleet block grows while a detail is open; `.activity-panel` is the scroller
+	   (`overflow: auto`), and a closed row's 51 px peek and the row layout are untouched.
+	   This is the one `:has()` rule in this file: the open detail lives several levels below `ul.fleet`, inside
+	   the `<li>` it belongs to (a keyed list must not be reshuffled by an open state), so nothing on `.fleet`
+	   itself would know about it without a new conditional in the panel. */
+	.fleet:has(.fleet-transcript) { max-height: none; }
 	/* The fleet's three tap targets — open, stop, send — at the phone's floor, and the steer box at the same
 	   height so one line of controls reads as one line of controls. */
 	.fleet-open, .fleet-stop, .fleet-send, .fleet-steer { min-width: 2.75rem; min-height: 2.75rem; }

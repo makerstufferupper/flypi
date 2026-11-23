@@ -636,6 +636,11 @@ describe("protocol: the subagentTranscript command and its result field", () => 
 			'{"type":"subagentTranscript","agentId":"agent-1"}',
 			'{"type":"subagentTranscript","conversationId":"c1","agentId":""}',
 			'{"type":"subagentTranscript","conversationId":"c1","agentId":7}',
+			// T46.6.5: a path a client invents is **refused**, not carried to the handler. The schema used to be open
+			// (typebox objects are), so this frame parsed and reached `subagentTranscript` with the field on it — the
+			// only reason nothing leaked was that the read resolves the path from the store. Close the schema and the
+			// field cannot arrive at all, which is what the comment in `src/server/resources-server.ts` now points at.
+			'{"type":"subagentTranscript","conversationId":"c1","agentId":"agent-1","sessionFile":"/home/operator/.flypi/sessions/somebody-else.jsonl"}',
 		]) {
 			expect(parseClientCommand(raw).ok, raw).toBe(false);
 		}
@@ -730,16 +735,27 @@ describe("protocol: stopping and steering one subagent", () => {
 		expect(parseClientCommand('{"type":"subagentSteer","conversationId":"c1","agentId":"a-1","message":"   "}').ok).toBe(true);
 	});
 
-	it("declares no path field on either command, because the row is the address", () => {
+	it("declares no path field on either command, and refuses one a client invents", () => {
 		// The whole declared list, so a path field cannot be added to one of them without this row failing.
 		expect(Object.keys(SubagentStopCommand.properties).sort()).toEqual(["agentId", "conversationId", "requestId", "type"]);
 		expect(Object.keys(SubagentSteerCommand.properties).sort()).toEqual(["agentId", "conversationId", "message", "requestId", "type"]);
-		// And a client that invents a path anyway has it ignored rather than read: the control's address is the
-		// pair, and `sessionFile` is store-only since T46.6.1b (`FleetRowSchema` refuses it on the way out, and
-		// `sessionFileIn` still refuses a client-named child path for the commands that take one).
-		const invented = parseClientCommand('{"type":"subagentStop","conversationId":"c1","agentId":"a-1","sessionFile":"/home/operator/.flypi/sessions/child.jsonl"}');
-		expect(invented.ok).toBe(true);
-		if (invented.ok) expect("sessionFile" in (invented.command as { conversationId: string })).toBe(true);
+		// And a client that invents a path anyway is **refused** (T46.6.5). This assertion used to pin the opposite —
+		// that the field *survived* parsing — because the two control schemas and the transcript read were the three
+		// in this file left open, and `additionalProperties: false` is what makes a field that is undeclared also
+		// unacceptable. Refusing it is the whole defence: the address is the pair, `sessionFile` is store-only since
+		// T46.6.1b, and a handler that ever read a path off its command would then have no accepted frame to read it
+		// from (reviewer mutation (b)).
+		for (const raw of [
+			'{"type":"subagentStop","conversationId":"c1","agentId":"a-1","sessionFile":"/home/operator/.flypi/sessions/child.jsonl"}',
+			'{"type":"subagentSteer","conversationId":"c1","agentId":"a-1","message":"read my transcript","sessionFile":"/home/operator/.flypi/sessions/child.jsonl"}',
+			// The closure is not about one field name: any undeclared field is a refused frame now.
+			'{"type":"subagentStop","conversationId":"c1","agentId":"a-1","path":"/home/operator/child.jsonl"}',
+			'{"type":"subagentSteer","conversationId":"c1","agentId":"a-1","message":"x","settleTimeoutMs":1}',
+		]) {
+			expect(parseClientCommand(raw).ok, raw).toBe(false);
+		}
+		// And the plain commands still parse, so the refusals above are the extra fields and nothing else.
+		expect(parseClientCommand('{"type":"subagentStop","conversationId":"c1","agentId":"a-1"}').ok).toBe(true);
 	});
 
 	it("answers a control with the agent it was addressed to and whether it settled", () => {

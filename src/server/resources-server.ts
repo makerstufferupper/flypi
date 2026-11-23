@@ -307,8 +307,11 @@ export function resourceEntries(deps: ResourceDeps): BuiltInResources {
 					read: "this flypi process has no subagent transcripts to read — `flypi start` serves the conversations that have one",
 					write: "this flypi process has no subagent transcripts to read — `flypi start` serves the conversations that have one",
 				},
-				// Both halves of the address come from the command, and only those two: the handler is handed the
-				// parsed command, whose schema declares no path, so a client cannot add one it wants opened. The
+				// Both halves of the address come from the command, and only those two — and nothing else can, because
+				// the command's schema is `additionalProperties: false` (T46.6.5): a frame that adds a `sessionFile` of
+				// its own is refused by `parseClientCommand` and never reaches this handler. That closure, not intent, is
+				// why a client cannot name a file to be opened; `tests/server/resources-server.ts` additionally pins that
+				// the reader is handed the pair alone whatever the command object it was given happens to carry. The
 				// outcome — entries or one of three reasons — is the answer itself, not a guard: a row with no
 				// transcript is a fact about the child, not about this process.
 				read: (command) => {

@@ -794,6 +794,39 @@ describe("the subagentTranscript resource is optional in the table and takes the
 		// The guard's answer flips with the dep, which is what makes the refusal above a guard and not a stub.
 		expect(refusal(target.impl, "read")).toBeNull();
 	});
+
+	/**
+	 * The reviewer's mutation (b): a reader that resolved its path from the **request** instead of the store. It
+	 * survived the shipped suite (526 server+agent tests green) because nothing in it handed the handler a command
+	 * that carried a path — the schema was open enough to accept one from the wire, yet no test sent one.
+	 *
+	 * Two layers, both pinned, because either alone leaves a way through: the schema refuses the field on the frame
+	 * (`tests/server/protocol.test.ts`), and the reader is given **the pair and nothing else** whatever its command
+	 * object happens to carry — which is what a `sessionFile`-forwarding read cannot survive.
+	 */
+	it("hands the reader the pair and nothing else, even when the command object carries a path", () => {
+		const calls: unknown[][] = [];
+		const entries = resourceEntries({
+			paths: flypiPaths(mkdtempSync(join(tmpdir(), "flypi-transcript-path-"))),
+			reloadExtensions: async () => {},
+			subagentTranscript: (...args) => {
+				calls.push(args);
+				return { ok: false as const, agentId: "agent-2", reason: "no-transcript" as const };
+			},
+		});
+		const target = commandTargets(entries).get("subagentTranscript")!;
+		// Deliberately **not** a parsed command — the parser refuses a path now. This is what the handler would do if
+		// it went reading fields off whatever object the dispatcher handed it, which is the mutation.
+		const withPath = {
+			type: "subagentTranscript",
+			conversationId: "conv-a",
+			agentId: "agent-2",
+			sessionFile: "/home/operator/.flypi/sessions/somebody-else.jsonl",
+		} as unknown as CommandOf<"subagentTranscript">;
+		expect(target.run(withPath)).toEqual({ ok: false, agentId: "agent-2", reason: "no-transcript" });
+		expect(calls).toEqual([["conv-a", "agent-2"]]);
+		expect(JSON.stringify(calls)).not.toContain("somebody-else.jsonl");
+	});
 });
 
 /**

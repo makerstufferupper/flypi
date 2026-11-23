@@ -673,17 +673,26 @@ export type SubagentTranscript = Static<typeof SubagentTranscript>;
  * name a path it had been shown even if it tried: `sessionFile` is a field of the fleet **store** and not of the
  * frame (T46.6.1b — `FleetRowSchema` does not declare it, and `wireFleet` removes it from every row before the
  * frame or the snapshot answer is built), so `conversationId` plus `agentId` is the whole address and the server
- * resolves the pair to the row's own file. A path a client invented anyway is not one flypi would open:
- * `sessionFileIn` exists precisely to refuse a client-named path, and it still does. The `agentId` is the same
- * 1..512 string `FleetRowSchema.id` declares, because it is the row's own id. (T46.5 kept the path off the page
- * and `.scratch/plans/t46-6-plan.md` decision 3 kept it out of the panel; T46.6.1b is what took it off the wire.)
+ * resolves the pair to the row's own file.
+ *
+ * **`additionalProperties: false` is what makes that a refusal rather than a habit** (T46.6.5). Typebox leaves an
+ * object open, so while this schema was open a client that invented `sessionFile` anyway had it parse, ride the
+ * dispatcher and arrive on the handler — nothing leaked only because the read ignores it. That shape is exactly
+ * what a later "resolve the path from the request" change would reach for, and a client-named path would read any
+ * `.jsonl` under `paths.root`, i.e. another conversation's chat. Closed here, there is no accepted frame carrying
+ * one for a handler to honor. `sessionFileIn` (`src/server/session-registry.ts`) stays where it is: it guards the
+ * commands that do take a client path (`switchSession`, `deleteSession`), and it still refuses every child path.
+ * The `agentId` is the same 1..512 string `FleetRowSchema.id` declares, because it is the row's own id.
  */
-export const SubagentTranscriptCommand = Type.Object({
-	type: Type.Literal("subagentTranscript"),
-	conversationId: Id,
-	agentId: Id,
-	requestId: Type.Optional(RequestId),
-});
+export const SubagentTranscriptCommand = Type.Object(
+	{
+		type: Type.Literal("subagentTranscript"),
+		conversationId: Id,
+		agentId: Id,
+		requestId: Type.Optional(RequestId),
+	},
+	{ additionalProperties: false },
+);
 
 /**
  * Why the host refused to control one agent, as a closed union so the page renders each without parsing prose.
@@ -751,22 +760,32 @@ export type SubagentControlCode = Extract<SubagentControl, { ok: false }>["code"
  *
  * Neither carries `settleTimeoutMs`: flypi lets the extension use its own default and sizes its own wait above
  * it (`src/server/subagent-control.ts`), so there is no value here for a client to get wrong.
+ *
+ * Both are `additionalProperties: false` for the same reason the read above is (T46.6.5): a control mutates a
+ * running agent, and an open object would let a frame carry fields these commands never declared — including a
+ * path, which is only ever resolved from the store.
  */
-export const SubagentStopCommand = Type.Object({
-	type: Type.Literal("subagentStop"),
-	conversationId: Id,
-	agentId: Id,
-	requestId: Type.Optional(RequestId),
-});
+export const SubagentStopCommand = Type.Object(
+	{
+		type: Type.Literal("subagentStop"),
+		conversationId: Id,
+		agentId: Id,
+		requestId: Type.Optional(RequestId),
+	},
+	{ additionalProperties: false },
+);
 
-export const SubagentSteerCommand = Type.Object({
-	type: Type.Literal("subagentSteer"),
-	conversationId: Id,
-	agentId: Id,
-	/** One line, going to a running agent's context — the same bound a memory body carries. */
-	message: Type.String({ minLength: 1, maxLength: 8_000 }),
-	requestId: Type.Optional(RequestId),
-});
+export const SubagentSteerCommand = Type.Object(
+	{
+		type: Type.Literal("subagentSteer"),
+		conversationId: Id,
+		agentId: Id,
+		/** One line, going to a running agent's context — the same bound a memory body carries. */
+		message: Type.String({ minLength: 1, maxLength: 8_000 }),
+		requestId: Type.Optional(RequestId),
+	},
+	{ additionalProperties: false },
+);
 
 /**
  * Which pi answers, what is on disk to move to, and what the daemon's daily registry answer said (Phase 8.4,

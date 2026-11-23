@@ -17,8 +17,8 @@ import type { FleetRow, SubagentsSnapshot, SubagentControl, SubagentControlCode 
 // A value import, unlike the type-only one above, and deliberately so: `src/shared/transcript.ts` is already
 // in the browser bundle (`ui/lib/app-state.svelte.ts:15`), and pricing a row twice — here and in the sidebar
 // — is exactly the drift that file's `costOf` exists to prevent.
-import { usageOf } from "../../src/shared/transcript.ts";
-import type { RenderedMessage } from "../../src/shared/transcript.ts";
+import { compact, usageOf } from "../../src/shared/transcript.ts";
+import type { RenderedMessage, RenderedUsage } from "../../src/shared/transcript.ts";
 
 /** The plain-English reason a row carries no steer or stop control (plan decision 10; T46.6 owns controls). */
 const NO_CONTROL = "a nested or workflow agent cannot be steered or stopped by the host";
@@ -64,6 +64,38 @@ const FAILURE: Record<FleetTranscriptFailure, string> = {
 const READING = "reading this agent's transcript…";
 /** An agent that wrote a transcript and put nothing in it — not a failure, and not a blank panel either. */
 const EMPTY_TRANSCRIPT = "this transcript holds nothing.";
+
+/**
+ * What the open transcript does **not** contain, said on the screen (T46.6.5, live L4(b)).
+ *
+ * The server reads, redacts and ships all five block kinds (`SubagentTranscriptEntry`,
+ * `src/server/protocol.ts:617-621`); the page renders a child's message with the conversation's own renderer,
+ * `ui/MessageBody.svelte`, whose `spoken()` filter draws text and image. So a child that ran eleven commands
+ * opens as its prompt, its token counts and its last sentence — while its own row above reads `11 tool uses`.
+ * That gap is a decision (the drilldown must not disagree with the chat, and tool output is the most
+ * secret-bearing part of a transcript), but a decision carried only in a code comment leaves an operator unable
+ * to tell "this child did nothing" from "this view does not show what it did". So the sentence is static and it
+ * is on screen.
+ */
+export const TRANSCRIPT_OMITS = "thinking and tool calls are not shown here";
+
+/**
+ * One entry's usage line, priced the way the row above it is priced — the same `priced()` rule, so the two
+ * cannot tell two stories about one zero (T46.6.5, live L4).
+ *
+ * `formatUsage` (`src/shared/transcript.ts:384`) always appends `$${cost.toFixed(4)}`, and for the conversation
+ * that is its own decision: a chat line saying `$0.0000` is a real claim about a real message, and T46.6.5 did
+ * not touch that shared choke point. Here it sat directly under a fleet row that prints no `$` for the same
+ * zero. The token segments are written out rather than taken from `formatUsage`'s output — cutting a suffix off
+ * a formatter's string would make the two lines drift silently — and `fleet-panel.test.ts` holds the priced arm
+ * to `formatUsage`'s words byte for byte.
+ */
+export function transcriptUsageText(usage: RenderedUsage | undefined): string | undefined {
+	if (!usage) return undefined;
+	const tokens = `${compact(usage.input)} in / ${compact(usage.output)} out`;
+	const cache = usage.cacheRead ? ` / ${compact(usage.cacheRead)} cached` : "";
+	return priced(usage.cost) ? `${tokens}${cache} · $${usage.cost.toFixed(4)}` : `${tokens}${cache}`;
+}
 
 /**
  * What one row's control asked the host to do, and what came back

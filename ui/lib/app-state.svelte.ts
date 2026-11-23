@@ -695,9 +695,16 @@ export class FlypiAppState {
 	 * Open or close one fleet row's transcript on the chat on screen (T46.6.2). Read-only in both directions:
 	 * nothing here sends anything to the agent — that is `.3`, and it is a control, not a click on this row.
 	 *
-	 * Opening asks once. A row that has been opened before already holds what its read answered, and a closed row
-	 * asks for nothing: the transcript is a file the server has, and re-asking for bytes the page is holding is a
-	 * second read of something that cannot have changed underneath it.
+	 * Opening asks the server **once per row**, and that is the whole read policy: a row that has been opened
+	 * before re-opens from whatever its first read answered, and a closed row asks for nothing.
+	 *
+	 * That copy is a snapshot, not a live tail — and it is worth saying so plainly, because the file it came from
+	 * belongs to a child that may still be running and appending to it. Close a row and open it again during a run
+	 * and you get the entries as they were at the first read, not the newest ones: no second request is made, so
+	 * nothing refreshes it. The read is cheap and the server has the bytes, so the refresh is available; it is
+	 * simply not what this does.
+	 *
+	 * shortcut: one read per row per page — re-issue `#loadTranscript` on open if a live-tailing detail is wanted.
 	 */
 	toggleFleetTranscript(agentId: string): void {
 		const chat = this.#activeChat();
