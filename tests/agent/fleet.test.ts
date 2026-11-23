@@ -1472,7 +1472,8 @@ describe("redaction — the vault's values do not ride out on a fleet row", () =
 	// drilldown opens. Redact one of those and the row arrives with a value nobody can look up — a row whose
 	// `type` reads `[secret:fleet_api_key]` is a row that cannot be grouped, matched or drilled into, and a
 	// row whose `id` reads that is a key nothing holds. The cost of that choice is stated in `redactedRow`:
-	// a value that reaches one of these fields is not redacted, and it is on the wire.
+	// a value that reaches one of these fields is not redacted, and on the fields the frame still carries it is
+	// on the wire — `sessionFile` is the exception since T46.6.1b, which kept the path in the store.
 	it("does not rewrite the fields that are ids, enums or paths, even when one carries the value", () => {
 		vaultWithSecret();
 		const store = fleet("fleet-redact-fields");

@@ -386,9 +386,13 @@ describe("protocol: the subagents push frame", () => {
 	/** The recorded spawn, in the only four fields a row the reducer mints always has. */
 	const row = { id: "1cccd36f-2429-475", type: "general-purpose", description: "read SPIKE.md", status: "running", depth: 1 };
 	/**
-	 * The same row with every field it can ever carry filled at once — a shape no one run produces (a row is
-	 * not `running` and `completedAt` together, a workflow member has no `parentAgentId`), but the only way
-	 * one `checkServerFrame` call walks every field of the schema. `usage` is pi's own `Usage` kept verbatim.
+	 * The same row with every field a **wire** row can carry filled at once — a shape no one run produces (a row
+	 * is not `running` and `completedAt` together, a workflow member has no `parentAgentId`), but the only way one
+	 * `checkServerFrame` call walks every field of the schema. `usage` is pi's own `Usage` kept verbatim.
+	 *
+	 * No `sessionFile`, and that is the T46.6.1b invariant rather than an oversight: the field is the store's
+	 * (`src/agent/fleet.ts` keeps it, `subagentTranscript` resolves it server-side), it is undeclared on
+	 * `FleetRowSchema`, and the refusal below is what says a row that still carries it cannot reach a page.
 	 */
 	const full = {
 		...row,
@@ -401,7 +405,6 @@ describe("protocol: the subagents push frame", () => {
 		requestedThinking: "max",
 		handle: "@scout",
 		alias: "scout-2",
-		sessionFile: "/h/.flypi/agent/sessions/subagent-1.jsonl",
 		usage: { input: 5_100, output: 240, cacheRead: 0, totalTokens: 5_340, cost: { input: 0, output: 0, total: 0 } },
 		startedAt: 1_764_000_000_000,
 		completedAt: 1_764_000_012_000,
@@ -435,7 +438,7 @@ describe("protocol: the subagents push frame", () => {
 	});
 
 	// Every field of the row, one at a time, holding a value of the wrong type. The hand-written rejects below
-	// wrong-type three fields by hand; this walks the other nineteen, and a constraint deleted from one of them
+	// wrong-type three fields by hand; this walks the other eighteen, and a constraint deleted from one of them
 	// is precisely what coverage cannot flag: `Check` runs inside `node_modules/typebox`, outside
 	// `coverage.include`, so a schema arm nobody exercises shows no uncovered line anywhere.
 	it("refuses a row that puts a value of the wrong type in any one field", () => {
@@ -500,6 +503,22 @@ describe("protocol: the subagents push frame", () => {
 		]) {
 			expect(checkServerFrame({ ...frame, agents }).ok, JSON.stringify(agents)).toBe(false);
 		}
+	});
+
+	// T46.6.1b: `sessionFile` is a **store** field, not a wire one. `87d190f` made the drilldown resolve it
+	// server-side (`subagentTranscript {conversationId, agentId}`), so the page has no use for the path, and
+	// `src/server/session-registry.ts` drops it where a fleet row becomes wire bytes. Undeclaring the field is
+	// what makes a leak a **refused frame** rather than a silently-stripped one — a stronger guarantee than the
+	// panel's own refusal to render it (`ui/fleet-panel.test.ts`, kept as defence in depth), which is why this
+	// field is refused the way `outputFile` is.
+	it("refuses a row that carries the store's sessionFile, so a leak is caught at the frame", () => {
+		const leaked = { [full.id]: { ...full, sessionFile: "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-19T16-05-45-430Z_01a1f48e.jsonl" } };
+		expect(checkServerFrame({ ...frame, agents: leaked }).ok, "the pushed frame carries a row's host path").toBe(false);
+		// The snapshot answer carries the same rows under its own field, and refuses them the same way.
+		expect(checkServerFrame({ type: "result", requestId: "r24", subagents: { availability: "available", agents: leaked } }).ok, "the snapshot answer carries a row's host path").toBe(false);
+		// And the row the projection actually hands the wire — every field a wire row may hold, none of them a
+		// path — still passes, so the refusal above is the path and not the row.
+		expect(checkServerFrame({ ...frame, agents: { [full.id]: full } }).ok).toBe(true);
 	});
 
 	// `ExtensionUiFrame` is seqless by *absence*, and an absence is not a constraint: a typebox object with no
@@ -671,7 +690,9 @@ describe("protocol: the subagentTranscript command and its result field", () => 
 
 /**
  * `FleetRow` (`src/agent/fleet.ts`) and `FleetRowSchema` (`src/server/protocol.ts`) are two hand-maintained
- * definitions of one shape, and this is the pin that keeps them one shape. Nothing else checks it:
+ * definitions of one shape, and this is the pin that keeps them one shape — **minus the fields the store keeps
+ * for itself**, which is the deliberate gap `storeOnlyKeys` names below (T46.6.1b took `sessionFile` into it).
+ * Nothing else checks it:
  * `fleet.ts` must not import from `src/server/*` — it is the pure half, tested without a server — so nothing
  * is generated between the two, and outgoing frames are never validated (`send` only encodes,
  * `src/server/index.ts:201`, and `src/server/index.ts` holds no `Value.*` call at all). That is the same
@@ -698,7 +719,11 @@ describe("protocol: FleetRow and FleetRowSchema are one shape", () => {
 		usageOnlyChildren: { channel: string; data: Record<string, unknown> }[];
 	};
 
-	/** Compile-time exhaustiveness: drop a key from `FleetRow` or add one to it, and `npm run typecheck` fails here. */
+	/**
+	 * Compile-time exhaustiveness: drop a key from `FleetRow` or add one to it, and `npm run typecheck` fails
+	 * here. This is the **store's** key list, so `sessionFile` stays on it (T46.6.1b took it off the frame, not
+	 * off the row) and the schema is compared against it one assertion down.
+	 */
 	const fleetRowKeys: Record<keyof FleetRow, true> = {
 		id: true,
 		type: true,
@@ -724,8 +749,21 @@ describe("protocol: FleetRow and FleetRowSchema are one shape", () => {
 		isBackground: true,
 	};
 
-	it("declares exactly the keys FleetRow has, and no more", () => {
-		expect(Object.keys(FleetRowSchema.properties).sort()).toEqual(Object.keys(fleetRowKeys).sort());
+	/**
+	 * The store's fields that never reach a frame, and the reason each one stays behind: `sessionFile` is read
+	 * server-side by `subagentTranscript` and removed by `wireFleet` (`src/server/session-registry.ts`). The gap
+	 * assertion below is what keeps this list honest in both directions.
+	 */
+	const storeOnlyKeys = ["sessionFile"];
+
+	it("declares every FleetRow key but the store-only ones, and no more", () => {
+		expect(Object.keys(FleetRowSchema.properties).sort()).toEqual(
+			Object.keys(fleetRowKeys).filter((key) => !storeOnlyKeys.includes(key)).sort(),
+		);
+		// And the gap between the row and the schema **is** that list: a store field that is undeclared and
+		// unnamed here is one that would reach the wire by accident, and a name here the row no longer has is a
+		// list that outlived its reason.
+		expect(Object.keys(fleetRowKeys).filter((key) => !(key in FleetRowSchema.properties)).sort()).toEqual(storeOnlyKeys);
 		// Optionality is a second axis the key list cannot see: on typebox 1.3.27 an optional field stays a
 		// declared entry in `properties`, and only `required` drops it. So an edit could drop `Type.Optional`
 		// from a field every fixture row carries (`startedAt`) — mandatory on the wire while `FleetRow` still
@@ -742,6 +780,9 @@ describe("protocol: FleetRow and FleetRowSchema are one shape", () => {
 		for (const event of [...fixture.backgroundAgent, ...fixture.usageOnlyChildren]) rows = reduceFleet(rows, event.channel, event.data, NOW);
 		// The recorded spawn and the two children that reached that run's bus in `:usage` alone.
 		expect(Object.keys(rows)).toHaveLength(3);
+		// No `sessionFile` on any of them: no `subagents:*` payload carries one, so a reducer's row is a legal
+		// wire row as it stands. A row off `reconstruct` is not — it carries the path, and `wireFleet` is what
+		// takes it back off before the frame goes out (`src/server/session-registry.ts`).
 		// Each row on its own, so a failure names the row rather than the whole fleet.
 		for (const [id, single] of Object.entries(rows)) {
 			expect(checkServerFrame({ type: "subagents", conversationId: "fleet-1", availability: "available", agents: { [id]: single } }).ok, id).toBe(true);

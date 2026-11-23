@@ -517,14 +517,19 @@ const FleetStatus = Type.Union([
  * `tests/server/protocol.test.ts` — every key of the interface is declared here, and a row `reduceFleet`
  * actually produced off the recorded fixtures validates.
  *
- * Two fields decide themselves here rather than in the reducer. There is **no `outputFile`**: it is on no
- * `subagents:*` payload and on no persisted entry, so a declared field would read `undefined` after every
- * reload and the page could never tell "no file" from "lost" (plan decision 2) — and the row is
- * `additionalProperties: false`, which is what makes the wire refuse it: a typebox object is open by default,
- * and an open row would pass an extra field through as though it were declared. `sessionFile` is the opposite
- * case: it is on the persisted entry and on no event, which is what leaves the drilldown a target after a
- * reload. And `usage` is pi's own `Usage` kept verbatim, cost included, so it is `Type.Unknown()` rather than
- * a row of cost fields nobody computed the units of.
+ * Two fields are **absent here and present in the store**, for opposite reasons. There is **no `outputFile`**:
+ * it is on no `subagents:*` payload and on no persisted entry, so a declared field would read `undefined` after
+ * every reload and the page could never tell "no file" from "lost" (plan decision 2). There is **no
+ * `sessionFile`** either, and that one is a field the store keeps rather than a field that was never there:
+ * `src/agent/fleet.ts`'s row carries the agent's own persisted session path because `reconstruct` reads it off
+ * the conversation's `subagents:record` entry and `subagentTranscript` resolves it **server-side** from a
+ * conversation id plus an agent id (T46.6.1). The page therefore has no use for a host path, and
+ * `wireFleet` (`src/server/session-registry.ts`) drops it where a row becomes wire bytes. Both absences bite
+ * because the row is `additionalProperties: false`: a typebox object is open by default, so an open row would
+ * pass an undeclared field through as though it were declared and a leaked path would ride out quietly instead
+ * of **refusing the frame** — which is the guarantee this field is undeclared for, and a stronger one than the
+ * panel refusing to render it. And `usage` is pi's own `Usage` kept verbatim, cost included, so it is
+ * `Type.Unknown()` rather than a row of cost fields nobody computed the units of.
  */
 export const FleetRowSchema = Type.Object({
 	/** The extension's agent id, which is how the rows are keyed and how the drilldown asks. */
@@ -544,7 +549,6 @@ export const FleetRowSchema = Type.Object({
 	requestedThinking: Type.Optional(Type.String()),
 	handle: Type.Optional(Type.String()),
 	alias: Type.Optional(Type.String()),
-	sessionFile: Type.Optional(Type.String()),
 	usage: Type.Optional(Type.Unknown()),
 	/** Epoch ms. `startedAt`/`completedAt` are the payload's own when it carries one, else when flypi heard it. */
 	startedAt: Type.Optional(Type.Number()),
@@ -665,11 +669,14 @@ export type SubagentTranscript = Static<typeof SubagentTranscript>;
  * Ask for one subagent's transcript — read-only, redacted at the exit, and addressed by **conversation plus
  * agent id** and by nothing else.
  *
- * There is deliberately **no path field** on this command. The client has never seen one (the `subagents` frame
- * and snapshot carry `sessionFile` for the row, and T46.5 keeps it off the page; `.scratch/plans/t46-6-plan.md`
- * decision 3), and a path it invented is not a file flypi would open: `sessionFileIn` exists precisely to refuse
- * a client-named path, and it still does. The `agentId` is the same 1..512 string `FleetRowSchema.id` declares,
- * because it is the row's own id.
+ * There is deliberately **no path field** on this command, and none on the answer either. The client could not
+ * name a path it had been shown even if it tried: `sessionFile` is a field of the fleet **store** and not of the
+ * frame (T46.6.1b — `FleetRowSchema` does not declare it, and `wireFleet` removes it from every row before the
+ * frame or the snapshot answer is built), so `conversationId` plus `agentId` is the whole address and the server
+ * resolves the pair to the row's own file. A path a client invented anyway is not one flypi would open:
+ * `sessionFileIn` exists precisely to refuse a client-named path, and it still does. The `agentId` is the same
+ * 1..512 string `FleetRowSchema.id` declares, because it is the row's own id. (T46.5 kept the path off the page
+ * and `.scratch/plans/t46-6-plan.md` decision 3 kept it out of the panel; T46.6.1b is what took it off the wire.)
  */
 export const SubagentTranscriptCommand = Type.Object({
 	type: Type.Literal("subagentTranscript"),

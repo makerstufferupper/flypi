@@ -12,8 +12,10 @@
  *   the plan refuses (decision 8).
  * - The row carries no affordance: no button, no `role=button`, no `tabindex`, no click handler. T46.6 owns
  *   controls, and a DOM provably free of them is what stops .6 inheriting a half-built one (decision 6).
- * - The row's `sessionFile` — an absolute host path — never reaches the page (decision 7), and the closed
- *   sheet's peek line stays what it was (risk R4: it is 51 px of measured layout).
+ * - A row's absolute host path never reaches the page. T46.6.1b moved `sessionFile` from the frame to the fleet
+ *   store, so the field cannot arrive at all; the panel is still handed one the way a leak would hand it, and
+ *   renders neither it nor the path (decision 7, defence in depth). The closed sheet's peek line stays what it
+ *   was (risk R4: it is 51 px of measured layout).
  * - A row keeps its own DOM across a frame that adds a row: a group's open state lives on its `<details>`
  *   element, so an unkeyed list closes it under the operator (review 1).
  * - The ` · ` between a row's title and its meta is markup, not generated content, so the row still reads as
@@ -51,8 +53,16 @@ class FakeTransport implements Transport {
 	}
 }
 
-/** The host path T46.4 leaves on a top-level row, and the decision it is not rendered (decision 7). */
+/** The host path T46.4 left on a top-level row, planted here as a field the wire no longer declares. */
 const HOST_PATH = "/home/pi/.pi/agent/sessions/p.jsonl";
+
+/**
+ * A row carrying an absolute host path, as a **leak** rather than as a declared field: T46.6.1b moved
+ * `sessionFile` to the fleet store and off `FleetRowSchema`, so a frame that still carried one is refused at the
+ * protocol (`tests/server/protocol.test.ts`). What the panel's own refusal now pins is the layer behind that —
+ * handed a row with the field anyway, it renders neither the field nor the path.
+ */
+const leaked = (r: FleetRow): FleetRow => ({ ...r, sessionFile: HOST_PATH }) as unknown as FleetRow;
 
 const row = (over: Partial<FleetRow> = {}): FleetRow => ({
 	id: "a1",
@@ -126,7 +136,7 @@ const tree = {
 		startedAt: 2000,
 	}),
 	m1: row({ id: "m1", workflowId: "wf", type: "general-purpose", status: "completed", startedAt: 4000 }),
-	p: row({ id: "p", type: "general-purpose", description: "plans the work", status: "running", startedAt: 1000, sessionFile: HOST_PATH }),
+	p: leaked(row({ id: "p", type: "general-purpose", description: "plans the work", status: "running", startedAt: 1000 })),
 };
 
 const section = () => document.querySelector<HTMLElement>("[data-role='fleet-block']");
@@ -301,11 +311,13 @@ describe("the fleet section", () => {
 		expect(document.querySelector("[data-role='fleet']")).toBeNull();
 	});
 
-	// Decision 7: T46.4 leaves an absolute host path on a top-level row and the owner has not decided its
-	// keep/drop. The panel must not widen that leak by putting it in the page.
-	it("renders no sessionFile value and no host path", async () => {
+	// Decision 7, and the layer behind it. T46.4 left an absolute host path on a top-level row; T46.6.1b took it
+	// off the wire, where a row that carries it now **refuses the frame**. This stays as defence in depth: the
+	// panel is handed the field the way a leak would hand it, and must not widen that leak by putting it on screen.
+	it("renders no sessionFile value and no host path, even in a frame that leaks one", async () => {
 		await mountFleet(available(tree));
 		expect(section()).toBeTruthy(); // control: the rows that carry it are on the page
+		expect((tree.p as unknown as Record<string, unknown>).sessionFile).toBe(HOST_PATH);
 		expect(document.body.innerHTML).not.toContain(HOST_PATH);
 		expect(document.body.textContent).not.toContain("/home/");
 		expect(section()!.innerHTML).not.toContain("sessions");

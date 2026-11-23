@@ -14,7 +14,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SessionManager, type AgentSessionEvent, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { flypiPaths, type FlypiPaths } from "../agent/paths.ts";
-import { closeFleet, type FleetStore, installFleetBus, openFleet } from "../agent/fleet.ts";
+import { closeFleet, type FleetStore, installFleetBus, openFleet, type SubagentsSnapshot as FleetStoreSnapshot } from "../agent/fleet.ts";
 import { createFlypiSession, type FlypiModel, type FlypiSession, type FlypiThinkingLevel } from "../agent/runtime.ts";
 import { createTurnDriver, turnInput, type TurnDriver } from "../agent/turn.ts";
 import { readSubagentTranscript } from "./subagent-transcript.ts";
@@ -399,11 +399,12 @@ export class SessionRegistry {
 	 * The `subagents` snapshot of one conversation — the read behind the ninth resource
 	 * (`src/server/resources-server.ts`). The fleet is the one snapshot that belongs to a conversation rather
 	 * than to the process, so there is no meaningful "the fleet" to answer with when no conversation was named:
-	 * guessing one would be exactly the bug this resource exists not to have.
+	 * guessing one would be exactly the bug this resource exists not to have. The rows go out through
+	 * `wireFleet`, so this is the exit where a row's `sessionFile` stops being a path the browser is told about.
 	 */
 	fleetSnapshot(conversationId?: string): SubagentsSnapshot {
 		if (!conversationId) throw new Error("the subagents snapshot needs a conversation id");
-		return this.get(conversationId).fleet.snapshot();
+		return wireFleet(this.get(conversationId).fleet.snapshot());
 	}
 
 	/**
@@ -429,9 +430,9 @@ export class SessionRegistry {
 	 * never the path (`src/server/subagent-transcript.ts`).
 	 */
 	subagentTranscript(conversationId: string, agentId: string): SubagentTranscript {
-		// The same snapshot the `subagents` resource serves, so there is one read of the fleet rather than two:
-		// `sessionFile` is deliberately not one of the four fields `redactedRow` rewrites (`src/agent/fleet.ts`),
-		// so the path arrives here exactly as the store holds it.
+		// The store's own snapshot rather than `fleetSnapshot`'s, and deliberately so: that one is the wire and
+		// drops `sessionFile` (`wireFleet`), while this read needs the path exactly as the store holds it —
+		// `sessionFile` is not one of the four fields `redactedRow` rewrites (`src/agent/fleet.ts`).
 		const row = this.get(conversationId).fleet.snapshot().agents[agentId];
 		if (!row) return { ok: false, agentId, reason: "unknown-agent" };
 		// The common case, and not an error: nested and workflow-owned children never persist a session at all
@@ -495,7 +496,7 @@ export class SessionRegistry {
 				// Nobody watching: drop the frame. The snapshot is the recovery path for a page that was not
 				// attached (decision 11), so a frame with no listener to hand it to carries nothing anybody missed.
 				if (uiListeners.size === 0) return;
-				const { availability, agents } = fleet.snapshot();
+				const { availability, agents } = wireFleet(fleet.snapshot());
 				for (const listener of uiListeners) listener({ type: "subagents", conversationId: id, availability, agents });
 			},
 		});
@@ -609,6 +610,32 @@ export class SessionRegistry {
 		// that is gone.
 		conversation.turn.dispose();
 	}
+}
+
+/**
+ * The fleet as it leaves the server: the store's snapshot with every row's `sessionFile` dropped.
+ *
+ * The store keeps that field and this file is the only thing that reads it (`subagentTranscript` resolves a
+ * conversation plus an agent id to the row's own path and opens it) — which is the whole reason the drop cannot
+ * live in `snapshot()` itself: that is the read the drilldown uses. What the page gets instead is a row with no
+ * path on it, from the one projection both of its exits go through: the `subagents` resource's answer and the
+ * coalesced push frame.
+ *
+ * The field is undeclared on `FleetRowSchema` for exactly that reason (`src/server/protocol.ts`): the row is
+ * `additionalProperties: false`, so a projection that stopped dropping it would produce a **refused frame**
+ * rather than one carrying an absolute host path. `tests/server/protocol.test.ts` and
+ * `tests/server/session-registry.test.ts` pin both halves of that.
+ *
+ * Every row is copied, which is load-bearing rather than tidy: `snapshot()` hands out the rows the store holds
+ * when no row needed redacting, and a caller that wrote to the frame it was handed would rewrite the fleet.
+ * One call per pushed frame — at most one per `COALESCE_MS` per conversation (`src/agent/fleet.ts`) — and one
+ * per `subagents` read.
+ */
+function wireFleet(snapshot: FleetStoreSnapshot): SubagentsSnapshot {
+	return {
+		availability: snapshot.availability,
+		agents: Object.fromEntries(Object.entries(snapshot.agents).map(([id, { sessionFile: _sessionFile, ...row }]) => [id, row])),
+	};
 }
 
 /**

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { flypiEventBus } from "../../src/agent/bus.ts";
 import { closeFleet, openFleet } from "../../src/agent/fleet.ts";
 import type { FlypiSession } from "../../src/agent/runtime.ts";
-import type { SubagentsFrame } from "../../src/server/protocol.ts";
+import { checkServerFrame, type SubagentsFrame } from "../../src/server/protocol.ts";
 import { SessionRegistry, type CreateSession } from "../../src/server/session-registry.ts";
 import { startMemoryServer } from "../../src/memory/mcp.ts";
 import { setDigest } from "../../src/memory/recall.ts";
@@ -976,6 +976,46 @@ describe("the conversation's fleet store", () => {
 			h.registry.dispose();
 			h.cleanup();
 			held.dispose();
+		}
+	}, 20_000);
+
+	// T46.6.1b: the row's `sessionFile` is a store field. `subagentTranscript` resolves conversation + agent id
+	// → row → path **server-side** (`87d190f`), so the page has no use for it and one projection drops it where a
+	// row becomes wire bytes. Both exits are asserted because both reach a browser, and the store is asserted
+	// because the transcript read still opens the file the row names.
+	it("keeps a row's sessionFile in the store and off the snapshot answer and the pushed frame", async () => {
+		const h = await harness(toolTurn());
+		let detach: (() => void) | undefined;
+		try {
+			const conversation = await h.registry.create();
+			const hostPath = "/home/operator/.pi/agent/sessions/--home-operator-ws-project--/2026-11-19T16-05-45-430Z_01a1f48e.jsonl";
+			// The one route a row has to a path: a persisted `subagents:record` entry (`reconstruct`, no event carries one).
+			conversation.fleet.seed([{ type: "custom", customType: "subagents:record", data: { id: "pathed", type: "scout", status: "completed", startedAt: 1, completedAt: 2, sessionFile: hostPath } }]);
+			// The store keeps it — `subagentTranscript` opens exactly this string.
+			expect(conversation.fleet.snapshot().agents["pathed"]!.sessionFile).toBe(hostPath);
+			// The snapshot answer does not carry it.
+			const answer = JSON.stringify(h.registry.fleetSnapshot(conversation.id));
+			expect(answer).toContain("pathed"); // control: the row is on the wire, the path is not
+			expect(answer).not.toContain(hostPath);
+			expect(answer).not.toContain("sessionFile");
+			// Nor does the pushed frame: the same rows out of the same store, a different route to the page.
+			const frames: SubagentsFrame[] = [];
+			detach = h.registry.attachUi(conversation.id, (frame) => {
+				if (frame.type === "subagents") frames.push(frame);
+			});
+			flypiEventBus().view(conversation.id).emit("subagents:started", { id: "later", type: "general-purpose", description: "a page is attached" });
+			await new Promise((resolve) => setTimeout(resolve, 400)); // past the 250 ms window a changed row arms
+			expect(frames).toHaveLength(1);
+			expect(frames[0]!.agents["pathed"]).toBeTruthy(); // control, as above
+			const pushed = JSON.stringify(frames[0]);
+			expect(pushed).not.toContain(hostPath);
+			expect(pushed).not.toContain("sessionFile");
+			// And the frame that stays silent about the path is still a frame the protocol accepts.
+			expect(checkServerFrame(frames[0]).ok, JSON.stringify(frames[0])).toBe(true);
+		} finally {
+			detach?.();
+			h.registry.dispose();
+			h.cleanup();
 		}
 	}, 20_000);
 

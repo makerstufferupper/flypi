@@ -534,8 +534,9 @@ const COALESCE_MS = 250;
  * byte, next to a `description` reading `[secret:NAME]`. `handle` stays out on evidence rather than on
  * looks: it is `assignHandle(handleBase(type))` (`$SA/src/agent-manager.ts:602-608`) — derived from the
  * agent **type**, never from a payload — and on a live row it is `undefined` at all, since it rides on the
- * persisted entry and on no event (`reconstruct`'s note). `sessionFile` ships an absolute host path, which
- * redaction cannot fix and decision 2 keeps; it is a risk-ledger item, not a field of this function's.
+ * persisted entry and on no event (`reconstruct`'s note). `sessionFile` is not this function's field either, and
+ * it no longer leaves the process at all: T46.6.1b keeps it in the store and off the frame (`wireFleet`,
+ * `src/server/session-registry.ts`), where rewriting a stored path would open nothing.
  *
  * **The limit, and it is not a small one** (plan D12, risk R2): `redactSecrets` takes no vault — it pulls its
  * values from a process-wide source whose only wiring site in this tree is `setSecretSource` inside
