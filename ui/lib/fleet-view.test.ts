@@ -11,10 +11,21 @@
  * (`ui/ActivityPanel.svelte`'s own comment on interpolated multi-branch text says the same).
  */
 import { describe, expect, it } from "vitest";
-import { fleetGroups, fleetNodeKey, fleetRowText, workflowLine, type FleetNode } from "./fleet-view.ts";
+import {
+	fleetGroups,
+	fleetNodeKey,
+	fleetRowText,
+	openable,
+	transcriptLine,
+	workflowLine,
+	type FleetNode,
+	type FleetTranscriptRead,
+} from "./fleet-view.ts";
 import type { FleetRow, SubagentsSnapshot } from "../../src/server/protocol.ts";
+import type { RenderedMessage } from "../../src/shared/transcript.ts";
 
 const noControl = "a nested or workflow agent cannot be steered or stopped by the host";
+const noTranscript = "a nested or workflow agent keeps no transcript of its own";
 
 const row = (over: Partial<FleetRow> = {}): FleetRow => ({
 	id: "a1",
@@ -236,6 +247,85 @@ describe("fleetRowText", () => {
 		expect(fleetRowText(row({ parentAgentId: "p", depth: 2 })).noControlReason).toBe(noControl);
 		// A workflow member runs at depth 1 and still answers to no host-side control.
 		expect(fleetRowText(row({ workflowId: "wf", depth: 1 })).noControlReason).toBe(noControl);
+	});
+
+	// Plan decision 5: the same rows that cannot be steered are the rows that never persist a session
+	// (`$SA/src/index.ts:521` is top-level-only), so the row says that instead of offering a click that leads
+	// nowhere. It is the same tree rule, and `handle` is refuted above for the same reason.
+	it("names the missing transcript exactly when a parent or a workflow owns the row", () => {
+		expect(fleetRowText(row({ depth: 1 })).noTranscriptReason).toBe("");
+		expect(fleetRowText(row({ handle: "general-purpose", depth: 1 })).noTranscriptReason).toBe("");
+		expect(fleetRowText(row({ parentAgentId: "p", depth: 2 })).noTranscriptReason).toBe(noTranscript);
+		expect(fleetRowText(row({ workflowId: "wf", depth: 1 })).noTranscriptReason).toBe(noTranscript);
+	});
+});
+
+// What the panel may offer a click to. This is the one predicate that decides whether a row gets a button, so
+// it is decided here, where every arm is a row of a table, rather than in markup.
+describe("openable", () => {
+	it("is true for a top-level agent and false for every row a parent or a workflow owns", () => {
+		const table: [string, Partial<FleetRow>, boolean][] = [
+			["top level, nothing else", { depth: 1 }, true],
+			["top level with a handle", { depth: 1, handle: "general-purpose" }, true],
+			["top level, completed", { depth: 1, status: "completed" }, true],
+			["a nested child", { parentAgentId: "p", depth: 2 }, false],
+			["a workflow member", { workflowId: "wf", depth: 1 }, false],
+			// The wire declares the two as independent Optionals, so a row carrying both is constructible.
+			["both at once", { parentAgentId: "p", workflowId: "wf", depth: 2 }, false],
+		];
+		for (const [what, over, expected] of table) expect(openable(row(over)), what).toBe(expected);
+	});
+
+	// The two refusals are the same fact about the tree — an owned child persists nothing and is reachable by
+	// no host control — so they cannot be allowed to disagree about which row they describe.
+	it("is the exact opposite of the row's no-control reason", () => {
+		for (const over of [{ depth: 1 }, { handle: "h", depth: 1 }, { parentAgentId: "p", depth: 2 }, { workflowId: "wf" }, { parentAgentId: "p", workflowId: "wf" }]) {
+			const r = row(over);
+			expect(openable(r)).toBe(fleetRowText(r).noControlReason === "");
+			expect(openable(r)).toBe(fleetRowText(r).noTranscriptReason === "");
+		}
+	});
+});
+
+// The one line the open transcript region says when it holds no entries: the wait, or which of four things
+// went wrong. Composed here so the panel renders one string and the four arms are a table.
+describe("transcriptLine", () => {
+	const said = (text: string): RenderedMessage[] => [{ role: "assistant", blocks: [{ kind: "text", text }] }];
+	const read = (over: Partial<FleetTranscriptRead> = {}): FleetTranscriptRead => ({
+		open: true,
+		loading: false,
+		entries: [],
+		...over,
+	});
+
+	it("says it is reading while the read is on its way", () => {
+		expect(transcriptLine(read({ loading: true }))).toBe("reading this agent's transcript…");
+		// The wait outranks a stale half-answer: an open row shows one line, not a transcript and a spinner.
+		expect(transcriptLine(read({ loading: true, entries: said("older"), failure: "unreadable" }))).toBe(
+			"reading this agent's transcript…",
+		);
+	});
+
+	// Four outcomes, four sentences: "could not read it" and "there was nothing to read" are different facts
+	// about the agent, and an operator who is told the wrong one looks in the wrong place.
+	it("says each reason in its own words", () => {
+		expect(transcriptLine(read({ failure: "unknown-agent" }))).toBe(
+			"that agent is gone from this conversation — there is nothing left to read.",
+		);
+		expect(transcriptLine(read({ failure: "no-transcript" }))).toBe("this agent kept no transcript of its own.");
+		expect(transcriptLine(read({ failure: "unreadable" }))).toBe("its transcript was kept but cannot be read.");
+		expect(transcriptLine(read({ failure: "no-answer" }))).toBe("flypi did not answer — nothing is waiting for it any more.");
+		// Distinct, so a test that asserts one cannot be satisfied by another.
+		const lines = ["unknown-agent", "no-transcript", "unreadable", "no-answer"].map((reason) =>
+			transcriptLine(read({ failure: reason as never })),
+		);
+		expect(new Set(lines).size).toBe(4);
+		expect(new Set(lines.map((line) => line.length)).size).toBe(4);
+	});
+
+	it("says nothing when there are entries to show, and says so when there are none", () => {
+		expect(transcriptLine(read({ entries: said("listed the files") }))).toBe("");
+		expect(transcriptLine(read())).toBe("this transcript holds nothing.");
 	});
 });
 

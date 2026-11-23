@@ -26,11 +26,13 @@
  * The transport fake is copied from `ui/app.test.ts:22-37` rather than imported, like every other UI test:
  * that file is the shared harness and stays untouched.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { tick } from "svelte";
 import App from "./App.svelte";
-import type { ClientCommand, FleetRow, ServerFrame, SubagentsSnapshot } from "../src/server/protocol.ts";
+import { FLEET_READ_WAIT_MS } from "./lib/app-state.svelte.ts";
+import type { ClientCommand, FleetRow, ServerFrame, SubagentTranscript, SubagentsSnapshot } from "../src/server/protocol.ts";
+import type { RenderedMessage } from "../src/shared/transcript.ts";
 import type { Transport } from "./lib/client.ts";
 
 type Signal = ServerFrame | { type: "connected" } | { type: "disconnected" };
@@ -74,6 +76,8 @@ const row = (over: Partial<FleetRow> = {}): FleetRow => ({
 });
 
 const NO_CONTROL = "a nested or workflow agent cannot be steered or stopped by the host";
+/** The sentence an owned row says instead of a button (plan decision 5). */
+const NO_TRANSCRIPT = "a nested or workflow agent keeps no transcript of its own";
 
 async function bind(transport: FakeTransport): Promise<void> {
 	transport.emit({ type: "connected" });
@@ -145,18 +149,40 @@ const li = (id: string) => document.querySelector(`[data-role='fleet'] [data-age
  * The row's own line, with the nested list left out: `textContent` of an `<li>` would answer for its
  * children too, and a parent must not look like it says what its child says.
  */
-function parts(id: string): { title: string; meta: string; noControl: string } {
+function parts(id: string): { title: string; meta: string; noControl: string; noTranscript: string } {
 	const own = (cls: string) =>
 		[...(li(id)?.children ?? [])].find((node) => node.classList.contains(cls))?.textContent ?? "";
-	return { title: own("fleet-title"), meta: own("fleet-meta"), noControl: own("fleet-nocontrol") };
+	return {
+		title: own("fleet-title"),
+		meta: own("fleet-meta"),
+		noControl: own("fleet-nocontrol"),
+		noTranscript: own("fleet-notranscript"),
+	};
 }
 const attr = (id: string, name: string) => li(id)?.getAttribute(name);
+/** The row's own transcript button — a direct child, so a child row's button cannot answer for the parent's. */
+const openButton = (id: string) =>
+	[...(li(id)?.children ?? [])].find((node) => (node as HTMLElement).dataset.role === "fleet-open") as HTMLButtonElement | undefined;
+/** The transcript region opened under a row. */
+const region = (id: string) => document.querySelector(`[data-role='fleet-transcript'][data-agent='${id}']`);
+/** Drilldown reads the page has put on the wire, in order. */
+const transcriptReads = (transport: FakeTransport) =>
+	transport.sent.filter(
+		(command): command is Extract<ClientCommand, { type: "subagentTranscript" }> => command.type === "subagentTranscript",
+	);
+/** Answer a row's read the way the resource dispatcher does: the request id, and no conversation. */
+async function answer(transport: FakeTransport, requestId: string, transcript: SubagentTranscript): Promise<void> {
+	transport.emit({ type: "result", requestId, subagentTranscript: transcript });
+	await tick();
+}
+const said = (text: string): RenderedMessage[] => [{ role: "assistant", blocks: [{ kind: "text", text }] }];
 /** The ids and workflow groups that sit at the top of the list, in the order they render. */
 const topLevel = () =>
 	[...document.querySelectorAll<HTMLLIElement>("[data-role='fleet'] > li")].map((li) => li.dataset.agent ?? `wf:${li.dataset.workflow}`);
 
 afterEach(() => {
 	cleanup();
+	vi.useRealTimers();
 	localStorage.removeItem("flypi.sheetOpen");
 	delete document.documentElement.dataset.sheet;
 	delete document.documentElement.dataset.nav;
@@ -357,12 +383,266 @@ describe("the fleet section", () => {
 		expect(topLevel()).toEqual(["p"]);
 	}, 3000);
 
-	// The T46.6 boundary, pinned in the DOM rather than in a comment (decision 6).
-	it("offers no control at all on a fleet row", async () => {
+	// The T46.6.2 boundary. A top-level row gets exactly one control, and it opens a read-only transcript;
+	// every row a parent or a workflow owns still has nothing to press, because there is nothing to open.
+	it("offers no control but the transcript, and none at all on an owned row", async () => {
 		await mountFleet(available(tree));
 		const fleet = section()!;
-		expect(fleet.querySelectorAll("button, [role='button'], [tabindex], [onclick], a[href]").length).toBe(0);
+		// The only buttons in the section are the openable rows' — `p` is the only top-level agent in the tree.
+		expect([...fleet.querySelectorAll("button")].map((button) => button.getAttribute("aria-label"))).toEqual([
+			"Open transcript for general-purpose · plans the work",
+		]);
+		for (const owned of ["c", "g", "m1", "m2"]) {
+			expect(openButton(owned), owned).toBeUndefined();
+			expect(document.querySelector(`[data-agent='${owned}']`)!.querySelector("button, [role='button'], [tabindex], [onclick], a[href]"), owned).toBeNull();
+		}
+		expect(li("c")!.outerHTML).not.toMatch(/tabindex|onclick|role="button"/i);
 		expect(fleet.outerHTML).not.toMatch(/tabindex|onclick|role="button"/i);
+	});
+});
+
+/**
+ * Opening one subagent's transcript from its row (T46.6.2). The page's half is an affordance and a read-only
+ * region: the affordance is a real `<button>` on the rows the host can read (the tree rule decides, not
+ * `handle` — `ui/lib/fleet-view.ts`'s `openable`), the owned rows get a sentence instead because they persist
+ * nothing (`$SA/src/index.ts:521`), and the region is the conversation's own message layout, because `entries`
+ * is `RenderedMessage[]` (`src/server/protocol.ts:631`) and a second renderer would be a second set of rules
+ * about what a message shows. No request is sent for a row the page knows cannot answer.
+ */
+describe("opening a subagent's transcript", () => {
+	it("gives an openable row a keyboard-reachable button named for that agent", async () => {
+		await mountFleet(available(tree));
+		const button = openButton("p")!;
+		expect(button.tagName).toBe("BUTTON");
+		expect(button.getAttribute("aria-label")).toBe("Open transcript for general-purpose · plans the work");
+		// A `<button>` is reachable with the keyboard on its own; `tabindex` would be the hack that says otherwise.
+		expect(button.getAttribute("tabindex")).toBeNull();
+		expect(button.getAttribute("aria-expanded")).toBe("false");
+		expect(region("p")).toBeNull();
+	});
+
+	// Plan decision 5: a nested or workflow-owned child never persists a session, so there is nothing to open.
+	// The row says that in words, and the page must not ask the server about a row it already knows the answer to.
+	it("says an owned row keeps no transcript, on both kinds of owned row", async () => {
+		await mountFleet(available(tree));
+		expect(parts("c").noTranscript).toBe(NO_TRANSCRIPT); // a nested child
+		expect(parts("g").noTranscript).toBe(NO_TRANSCRIPT); // a grandchild
+		expect(parts("m1").noTranscript).toBe(NO_TRANSCRIPT); // a workflow member, at depth 1
+		expect(parts("p").noTranscript).toBe(""); // the top-level row says nothing of the kind
+	});
+
+	it("sends no request for an owned row, however it is pressed", async () => {
+		const transport = await mountFleet(available({
+			c: row({ id: "c", parentAgentId: "p", depth: 2 }),
+			m: row({ id: "m", workflowId: "wf" }),
+			p: row({ id: "p" }),
+		}));
+		// Open the workflow group and press the member's row and its sentence: no control, so no request.
+		fireEvent.click(document.querySelector("[data-workflow='wf'] summary")!);
+		await tick();
+		for (const id of ["c", "m"]) {
+			fireEvent.click(li(id)!);
+			fireEvent.click(document.querySelector(`[data-agent='${id}'] .fleet-notranscript`)!);
+		}
+		await tick();
+		expect(transcriptReads(transport)).toHaveLength(0);
+	});
+
+	it("opens the transcript under the row, read-only, and asks that row's own conversation", async () => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+
+		const reads = transcriptReads(transport);
+		expect(reads).toHaveLength(1);
+		expect(reads[0]!.conversationId).toBe("c1");
+		expect(reads[0]!.agentId).toBe("p");
+		// The region is open and says it is waiting before anything answers.
+		const open = region("p")!;
+		expect(open.textContent).toContain("reading this agent's transcript");
+		expect(openButton("p")!.getAttribute("aria-expanded")).toBe("true");
+
+		await answer(transport, reads[0]!.requestId!, {
+			ok: true,
+			agentId: "p",
+			entries: [{ role: "user", blocks: [{ kind: "text", text: "read the repo" }] }, ...said("four files, no tests")],
+		});
+
+		const lines = [...open.querySelectorAll(".msg")];
+		expect(lines.map((node) => node.getAttribute("data-role"))).toEqual(["user", "assistant"]);
+		expect(open.textContent).toContain("four files, no tests");
+		expect(open.querySelector(".markdown")?.textContent).toContain("read the repo");
+		// Read-only: no way to answer the agent from here — that is T46.6.3's, and it is not here yet.
+		expect(open.querySelectorAll("input, textarea, select, button, [contenteditable], form").length).toBe(0);
+	});
+
+	it("reads a row exactly once, and re-opening asks for nothing", async () => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+		const requestId = transcriptReads(transport).at(-1)!.requestId!;
+		await answer(transport, requestId, { ok: true, agentId: "p", entries: said("four files") });
+		expect(region("p")!.textContent).toContain("four files");
+
+		fireEvent.click(openButton("p")!); // close it
+		await tick();
+		expect(region("p")).toBeNull();
+		expect(transcriptReads(transport)).toHaveLength(1);
+
+		fireEvent.click(openButton("p")!); // and open it again
+		await tick();
+		expect(transcriptReads(transport)).toHaveLength(1); // zero re-reads for a row already read
+		expect(region("p")!.textContent).toContain("four files");
+	});
+
+	// Three reasons, three sentences: an operator told the wrong one looks in the wrong place.
+	it.each([
+		["unknown-agent", "that agent is gone from this conversation", "cannot be read"],
+		["no-transcript", "kept no transcript of its own", "cannot be read"],
+		["unreadable", "kept but cannot be read", "no transcript of its own"],
+	] as const)("says %s in its own words", async (reason, own, notAnother) => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+		await answer(transport, transcriptReads(transport).at(-1)!.requestId!, { ok: false, agentId: "p", reason });
+
+		const line = region("p")!.textContent ?? "";
+		expect(line).toContain(own);
+		expect(line).not.toContain(notAnother); // not another reason's sentence
+		expect(line).not.toContain("reading"); // and it stopped waiting
+	});
+
+	// Nothing owes the page a frame (`§T46.5.4`: no ack, no replay-finished), so the page stops waiting on its
+	// own clock rather than spinning at the top of a scroll the operator cannot leave.
+	it("gives up on a read that never answers, in bounded time", async () => {
+		vi.useFakeTimers();
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+		expect(region("p")!.textContent).toContain("reading this agent's transcript");
+
+		vi.advanceTimersByTime(FLEET_READ_WAIT_MS);
+		await tick();
+		expect(region("p")!.textContent).toContain("flypi did not answer");
+		expect(transcriptReads(transport)).toHaveLength(1); // and it asks nothing further
+	});
+
+	// A transcript that exists and says nothing is not a read that failed; an empty region would read as one.
+	it("says an empty transcript is empty", async () => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+		await answer(transport, transcriptReads(transport).at(-1)!.requestId!, { ok: true, agentId: "p", entries: [] });
+		expect(region("p")!.textContent).toContain("this transcript holds nothing");
+	});
+
+	// §Spike: agent ids do not cross conversations, and the answer names none. Two conversations holding a row
+	// of the same id is what tells a routed answer from a wrong-routed one — the reply for the conversation that
+	// is no longer visible must not paint on the one that is.
+	it("does not paint an answer for a conversation that is no longer visible", async () => {
+		const transport = new FakeTransport();
+		render(App as Parameters<typeof render>[0], { props: { transport } });
+		await bind(transport);
+		// A second conversation, so the page holds two — and a row of the same id on each.
+		transport.emit({ type: "result", requestId: "r2", conversationId: "c2", sessionPath: "/tmp/other.jsonl" });
+		await tick();
+		const rows = available({ p: row({ id: "p", description: "plans the work" }) });
+		transport.emit({ type: "subagents", conversationId: "c2", ...rows });
+		await tick();
+
+		// Open the row on the conversation on screen (c2)…
+		fireEvent.click(openButton("p")!);
+		await tick();
+		const forC2 = transcriptReads(transport).at(-1)!.requestId!;
+		// …go back to c1, open its fleet, and open its own row of the same id…
+		transport.emit({ type: "result", requestId: "r3", conversationId: "c1", sessionPath: "/tmp/fleet.jsonl" });
+		await tick();
+		await push(transport, rows);
+		fireEvent.click(openButton("p")!);
+		await tick();
+		expect(transcriptReads(transport).at(-1)!.conversationId).toBe("c1");
+		const forC1 = transcriptReads(transport).at(-1)!.requestId!;
+
+		// …then answer c1's read while c2 is on screen. Nothing of it may appear.
+		transport.emit({ type: "result", requestId: "r2", conversationId: "c2", sessionPath: "/tmp/other.jsonl" });
+		await tick();
+		await answer(transport, forC1, { ok: true, agentId: "p", entries: said("c1 says hello") });
+		expect(document.body.textContent).not.toContain("c1 says hello");
+		expect(region("p")!.textContent).toContain("reading this agent's transcript");
+
+		// And c2's own answer paints, once, on c2.
+		await answer(transport, forC2, { ok: true, agentId: "p", entries: said("c2 says hello") });
+		expect(document.body.textContent).toContain("c2 says hello");
+		expect(document.body.textContent).not.toContain("c1 says hello");
+	});
+
+	// T46.5 live: an unkeyed list closed an open `<details>` when a late row sorted earlier. The region is added
+	// *inside* a row, so it must not disturb that: a frame landing while a transcript is open keeps both the
+	// group's open state and the open region's own element (live L11).
+	it("keeps an opened group and an opened transcript when a new row sorts in front", async () => {
+		const transport = await mountFleet(available(tree));
+		const details = document.querySelector<HTMLDetailsElement>("[data-workflow='wf'] details")!;
+		fireEvent.click(document.querySelector("[data-workflow='wf'] summary")!);
+		await tick();
+		expect(details.open).toBe(true);
+		fireEvent.click(openButton("p")!);
+		await tick();
+		const opened = region("p")!;
+		await answer(transport, transcriptReads(transport).at(-1)!.requestId!, { ok: true, agentId: "p", entries: said("four files") });
+
+		await push(transport, available({ early: row({ id: "early", startedAt: 1 }), ...tree }));
+
+		expect(topLevel()).toEqual(["early", "p", "wf:wf"]);
+		expect(document.querySelector("[data-workflow='wf'] details")).toBe(details);
+		expect(details.open).toBe(true);
+		expect(region("p")).toBe(opened); // the same element, still open, still showing what it read
+		expect(opened.textContent).toContain("four files");
+	});
+
+	// L4/L10: reading a transcript must not be a way to learn where the store keeps it. The row is handed the
+	// field the way a leak would, and the entries come back; neither puts a path on screen.
+	it("puts no path on screen with a transcript open", async () => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+		await answer(transport, transcriptReads(transport).at(-1)!.requestId!, { ok: true, agentId: "p", entries: said("wrote /tmp/out.txt") });
+		expect(region("p")!.textContent).toContain("/tmp/out.txt"); // control: the entries are on screen
+		expect(document.body.innerHTML).not.toContain(HOST_PATH);
+		// Scoped to the section: the sidebar already spells the session's own file name, and that is not this read.
+		expect(section()!.textContent).not.toContain("/home/");
+		expect(section()!.textContent).not.toContain(".jsonl");
+		expect(section()!.innerHTML).not.toContain("sessionFile");
+	});
+
+	// The phone has no second pane and no horizontal scroll (`ui/app.css`: the fleet box wraps, it does not
+	// scroll sideways). The region stays inside the row it belongs to — the element that wrap rule covers —
+	// rather than escaping the panel as an overlay the 390 px sheet cannot hold.
+	it("renders the transcript inside its own row, inside the fleet box", async () => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+		await answer(transport, transcriptReads(transport).at(-1)!.requestId!, { ok: true, agentId: "p", entries: said("a very long line ".repeat(40)) });
+		const open = region("p")!;
+		expect(li("p")!.contains(open)).toBe(true);
+		expect(section()!.contains(open)).toBe(true);
+		expect(open.closest("[data-agent]")?.getAttribute("data-agent")).toBe("p");
+	});
+
+	// The conversation's own renderer, so a transcript reads like the chat: role, price, markdown. This is what
+	// says it is not a second layout — the selectors are the chat's (`ui/app.test.ts:145,671`).
+	it("lays the entries out with the conversation's message markup", async () => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+		await answer(transport, transcriptReads(transport).at(-1)!.requestId!, {
+			ok: true,
+			agentId: "p",
+			entries: [{ role: "assistant", blocks: [{ kind: "text", text: "**four** files" }], usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 12, cost: 0 } }],
+		});
+		const message = region("p")!.querySelector(".msg")!;
+		expect(message.querySelector(".role")?.textContent).toBe("assistant");
+		expect(message.querySelector(".markdown strong")?.textContent).toBe("four");
+		expect(message.querySelector('[data-role="usage"]')).toBeTruthy();
 	});
 });
 

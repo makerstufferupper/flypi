@@ -18,9 +18,53 @@ import type { FleetRow, SubagentsSnapshot } from "../../src/server/protocol.ts";
 // in the browser bundle (`ui/lib/app-state.svelte.ts:15`), and pricing a row twice — here and in the sidebar
 // — is exactly the drift that file's `costOf` exists to prevent.
 import { usageOf } from "../../src/shared/transcript.ts";
+import type { RenderedMessage } from "../../src/shared/transcript.ts";
 
 /** The plain-English reason a row carries no steer or stop control (plan decision 10; T46.6 owns controls). */
 const NO_CONTROL = "a nested or workflow agent cannot be steered or stopped by the host";
+
+/**
+ * The reason a row carries no transcript to open (plan decision 5). The same rows the host cannot steer are
+ * the rows that persist nothing: only a top-level agent's session is written (`$SA/src/index.ts:521`), so
+ * there is no file behind an owned child's row and a click would lead to an empty panel.
+ */
+const NO_TRANSCRIPT = "a nested or workflow agent keeps no transcript of its own";
+
+/**
+ * Why the open transcript region is showing no entries: the server's three reasons
+ * (`SubagentTranscriptReason`, `src/server/protocol.ts:647`) plus the page's own — a read that never answered.
+ */
+export type FleetTranscriptFailure = "unknown-agent" | "no-transcript" | "unreadable" | "no-answer";
+
+/** One row's transcript read, as the panel holds it (`ui/lib/app-state.svelte.ts` owns the writes). */
+export interface FleetTranscriptRead {
+	/** Is this row expanded? A closed row keeps its read so re-opening asks for nothing. */
+	open: boolean;
+	/** The read is on its way; the page's own wait is what retires it (`FLEET_READ_WAIT_MS`). */
+	loading: boolean;
+	/** The agent's own messages, in the shape the wire carries them (`SubagentTranscriptEntry`). */
+	entries: RenderedMessage[];
+	/** Why there are no entries, or `undefined` while there is still nothing to explain. */
+	failure?: FleetTranscriptFailure;
+}
+
+/**
+ * What the open transcript region says when it holds no entries. Four outcomes, four sentences: "the agent is
+ * gone", "nothing was kept", "it was kept and cannot be opened" and "nothing answered" are different facts and
+ * an operator told the wrong one looks in the wrong place. `""` is the fifth: the entries are the content.
+ */
+const FAILURE: Record<FleetTranscriptFailure, string> = {
+	"unknown-agent": "that agent is gone from this conversation — there is nothing left to read.",
+	"no-transcript": "this agent kept no transcript of its own.",
+	unreadable: "its transcript was kept but cannot be read.",
+	"no-answer": "flypi did not answer — nothing is waiting for it any more.",
+};
+
+/** While the read is outstanding. The wait is bounded (`FLEET_READ_WAIT_MS`), so this line always ends. */
+const READING = "reading this agent's transcript…";
+
+/** An agent that wrote a transcript and put nothing in it — not a failure, and not a blank panel either. */
+const EMPTY_TRANSCRIPT = "this transcript holds nothing.";
 
 export type FleetNode =
 	| { kind: "agent"; row: FleetRow; children: FleetNode[] }
@@ -89,11 +133,11 @@ export function fleetNodeKey(node: FleetNode): string {
 }
 
 /**
- * The three strings one row shows: its name, the facts worth one line, and — when the host cannot reach
- * this agent at all — why. Every segment is there only when the row actually carries it, so a row from a
- * route that reports nothing says `running` and nothing else.
+ * The three strings one row shows: its name, the facts worth one line, and — when the host can neither reach
+ * this agent nor read a transcript of it — why. Every segment is there only when the row actually carries it,
+ * so a row from a route that reports nothing says `running` and nothing else.
  */
-export function fleetRowText(row: FleetRow): { title: string; meta: string; noControlReason: string } {
+export function fleetRowText(row: FleetRow): { title: string; meta: string; noControlReason: string; noTranscriptReason: string } {
 	const kind = row.type || "subagent";
 	const title = row.description ? `${kind} · ${row.description}` : kind;
 	const meta = [
@@ -108,11 +152,39 @@ export function fleetRowText(row: FleetRow): { title: string; meta: string; noCo
 		.join(" · ");
 	// The extension's own discriminator, not `handle`: `isTopLevelAgent = parentAgentId === undefined &&
 	// workflowId === undefined` ($SA/src/agent-manager.ts:141-145), which is what `rpc:steer` and `rpc:stop`
-	// test before answering ($SA/docs/rpc.md:102, `assertOwned`). `handle` was the plan's guess and live
-	// refuted it — 0 of 12 real rows carried one, top-level included (.scratch/live/t46-5-live.md), so keying
-	// this off `handle` told the operator that a plain top-level agent cannot be steered or stopped.
-	const owned = row.parentAgentId !== undefined || row.workflowId !== undefined;
-	return { title, meta, noControlReason: owned ? NO_CONTROL : "" };
+	// test before answering ($SA/docs/rpc.md:102, `assertOwned`) and what decides whether a child persists a
+	// session at all (`$SA/src/index.ts:521`). `handle` was the plan's guess and live refuted it — 0 of 12 real
+	// rows carried one, top-level included (.scratch/live/t46-5-live.md), so keying this off `handle` told the
+	// operator that a plain top-level agent cannot be steered or stopped, and has no transcript to open.
+	const owned = ownedBy(row);
+	return { title, meta, noControlReason: owned ? NO_CONTROL : "", noTranscriptReason: owned ? NO_TRANSCRIPT : "" };
+}
+
+/**
+ * Whether the host can read this agent's own transcript, so the panel knows which rows get a button
+ * (T46.6.2, plan decision 5). It is `fleetRowText`'s tree rule and nothing else — a nested or workflow-owned
+ * child never persists a session, so its row would open an empty panel — and it lives here for the same reason
+ * the row text does: the panel iterates, this module decides.
+ */
+export function openable(row: FleetRow): boolean {
+	return !ownedBy(row);
+}
+
+/** Which the two refusals are decided from, so they cannot disagree about which row they describe. */
+function ownedBy(row: FleetRow): boolean {
+	return row.parentAgentId !== undefined || row.workflowId !== undefined;
+}
+
+/**
+ * The one line an open transcript region says instead of entries — `""` when the entries are its content. The
+ * four arms are a table in `fleet-view.test.ts` rather than four branches in markup, which is what has been
+ * spending the `ui/**` branch floor.
+ */
+export function transcriptLine(read: FleetTranscriptRead): string {
+	// The wait outranks whatever the row held before: an open region says one thing, not a transcript and a spinner.
+	if (read.loading) return READING;
+	if (read.failure) return FAILURE[read.failure];
+	return read.entries.length ? "" : EMPTY_TRANSCRIPT;
 }
 
 /**

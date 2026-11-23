@@ -15,6 +15,7 @@ import type { FlypiAttachment } from "../../src/shared/attachments.ts";
 import { emptyTranscript, applyEvent, type Transcript } from "../../src/shared/transcript.ts";
 import { applyPerfEvent, emptyPerf, hasMeasurement, type Perf } from "../../src/shared/metrics.ts";
 import { loadLastAnswer, forgetLastAnswer, modelName, saveLastAnswer } from "./last-answer.ts";
+import type { FleetTranscriptRead } from "./fleet-view.ts";
 import type { ClientCommand, ConfigFileEdit, ConfigSnapshot, DebugInfo, DefaultsEdit, EndpointEdit, ExtensionUiFrame, McpEdit, McpStatusSnapshot, MemoryEdit, MemorySnapshot, PackagesSnapshot, PiVersions as PiVersionsSnapshot, SchedulerSnapshot, SecretEdit, SecretsSnapshot, ServerFrame, SessionSummary, SubagentAgentsSnapshot, SubagentsSnapshot } from "../../src/server/protocol.ts";
 import type { ResourceName } from "../../src/shared/resources.ts";
 import type { View } from "./route.ts";
@@ -38,6 +39,12 @@ interface Chat {
 	debug?: DebugInfo;
 	/** This conversation's subagents, as the snapshot it asked for and the frames it pushed last showed them. */
 	fleet?: SubagentsSnapshot;
+	/**
+	 * What each fleet row the operator opened has answered, keyed by agent id — the drilldown's whole state
+	 * (T46.6.2). A closed row keeps its read, so opening it again shows what came back and asks for nothing; a
+	 * row that was never opened has no entry at all, which is what keeps a fetch off the collapsed ones.
+	 */
+	fleetTranscripts?: Record<string, FleetTranscriptRead>;
 	/** Set when the daemon says a turn in this session was cut short by a restart. */
 	interruptedAt?: string;
 	extensionNotes: { message: string; level: string }[];
@@ -77,6 +84,19 @@ type BindTarget = { kind: "new"; replace?: string } | { kind: "open" } | { kind:
 
 const EMPTY_TRANSCRIPT = emptyTranscript();
 const EMPTY_PERF = emptyPerf();
+
+/**
+ * How long the page waits for one subagent's transcript before it says nothing answered (T46.6.2).
+ *
+ * The read owes no frame: `subagentTranscript` is a resource read through the same dispatcher as `subagents`,
+ * and that one has no ack and no replay-finished event (§T46.5.4), so a read that never came back would leave
+ * the row saying "reading…" for the rest of the session. The page owns the bound, exactly as plan decision 8
+ * says it owns the control timeouts. Ten seconds is the order the house already treats as a slow-but-legal round
+ * trip — the MCP probe's own wait, which is why its button cannot be pressed twice into ten seconds — and it is
+ * clear of the 5 s fleet-discovery window, so a slow answer is never announced as a lost one. The server's half
+ * is a local file open, so in practice this wait is never what you are waiting for.
+ */
+export const FLEET_READ_WAIT_MS = 10_000;
 
 export class FlypiAppState {
 	/** Every chat this page holds, in the order it opened them. Only the active one is rendered. */
@@ -187,6 +207,13 @@ export class FlypiAppState {
 	#debugTargets = new Map<string, string>();
 	/** Which chat a `subagents` request was asked for, for the same reason — its snapshot names no conversation. */
 	#fleetTargets = new Map<string, string>();
+	/**
+	 * Which row's read each outstanding `subagentTranscript` request is. That answer names no conversation
+	 * either (it goes through the same generic dispatcher as `subagents`), and agent ids do not cross
+	 * conversations (§Spike), so the request id is the only thing that can tell a late answer which row to
+	 * write. Writing it to the chat on screen would paint one agent's transcript under another's row.
+	 */
+	#transcriptReads = new Map<string, FleetTranscriptRead>();
 	#pendingRequest = new Map<string, (result: { conversationId?: string; sessionPath?: string; sessions?: SessionSummary[]; debug?: DebugInfo; config?: ConfigSnapshot; scheduler?: SchedulerSnapshot }) => void>();
 	// Not a resource: installUpdate keeps its own request Set next to the other Maps (`#requests` is the resource lanes).
 	#updateRequests: Set<string> = new Set();
@@ -231,6 +258,15 @@ export class FlypiAppState {
 	/** The fleet of the chat on screen. Every other conversation's rows stay on its own chat. */
 	get fleet(): SubagentsSnapshot | undefined {
 		return this.#activeChat()?.fleet;
+	}
+
+	/**
+	 * One row's transcript, for the row the chat on screen has open — and nothing for every other row, which is
+	 * what makes the panel's `{#if}` a render rather than a decision (`ui/lib/fleet-view.ts` decides the rest).
+	 */
+	fleetTranscript(agentId: string): FleetTranscriptRead | undefined {
+		const read = this.#activeChat()?.fleetTranscripts?.[agentId];
+		return read?.open ? read : undefined;
 	}
 
 	get interruptedAt(): string | undefined {
@@ -363,6 +399,10 @@ export class FlypiAppState {
 		chat.modelInUse = null;
 		chat.debug = undefined;
 		chat.fleet = undefined;
+		// The rows and the open transcripts both describe agents of the conversation that was forgotten: the
+		// agent ids are not this conversation's (§Spike), and an open row would be waiting on a read of a
+		// conversation that no longer has the agent.
+		chat.fleetTranscripts = undefined;
 		chat.interruptedAt = undefined;
 		chat.extensionNotes = [];
 		chat.extensionDialog = undefined;
@@ -612,6 +652,47 @@ export class FlypiAppState {
 		const requestId = nextId();
 		this.#fleetTargets.set(requestId, chat.id);
 		void this.request({ type: "subagents", conversationId: chat.conversationId, requestId });
+	}
+
+	/**
+	 * Open or close one fleet row's transcript on the chat on screen (T46.6.2). Read-only in both directions:
+	 * nothing here sends anything to the agent — that is `.3`, and it is a control, not a click on this row.
+	 *
+	 * Opening asks once. A row that has been opened before already holds what its read answered, and a closed row
+	 * asks for nothing: the transcript is a file the server has, and re-asking for bytes the page is holding is a
+	 * second read of something that cannot have changed underneath it.
+	 */
+	toggleFleetTranscript(agentId: string): void {
+		const chat = this.#activeChat();
+		if (!chat) return;
+		chat.fleetTranscripts ??= {};
+		const seen = chat.fleetTranscripts[agentId];
+		if (seen) {
+			seen.open = !seen.open;
+			return;
+		}
+		chat.fleetTranscripts[agentId] = { open: true, loading: true, entries: [] };
+		// Read back through the state tree rather than kept from the literal above: whatever answers later has to
+		// write the object the panel is bound to, or the transcript arrives and never repaints.
+		this.#loadTranscript(chat, agentId, chat.fleetTranscripts[agentId]!);
+	}
+
+	/**
+	 * Ask for one row's transcript on the conversation its own chat is bound to — never "the current chat", which
+	 * by the time the answer lands may be another one (§Spike: a second conversation answers another's agent id
+	 * with `Agent not found`, and this read would read that as a vanished agent).
+	 */
+	#loadTranscript(chat: Chat, agentId: string, read: FleetTranscriptRead): void {
+		const requestId = nextId();
+		this.#transcriptReads.set(requestId, read);
+		// The frame or the wait, whichever lands first, writes the row; the other finds the request retired and
+		// drops. No retry: an agent that did not answer in `FLEET_READ_WAIT_MS` has nothing to give.
+		setTimeout(() => {
+			if (!this.#transcriptReads.delete(requestId)) return;
+			read.loading = false;
+			read.failure = "no-answer";
+		}, FLEET_READ_WAIT_MS);
+		this.send({ type: "subagentTranscript", conversationId: chat.conversationId, agentId, requestId });
 	}
 
 	// ---- The page's views and the global settings surfaces -------------------------------------------------
@@ -970,6 +1051,20 @@ export class FlypiAppState {
 					// And nowhere when its chat is gone: `deleteSession` can remove a chat while its read is in
 					// flight, and a reply addressed to that chat is not the one on screen's.
 					if (chat) chat.fleet = frame.subagents;
+				}
+				if (frame.subagentTranscript) {
+					// The drilldown answer, written through the request id for the same reason as the snapshot above,
+					// and into the row's own read object — which is what keeps an answer for a conversation you left
+					// off the screen that is up now.
+					const read = this.#transcriptReads.get(frame.requestId);
+					// Retired already by the page's own wait, or never ours: "nothing answered" is that row's answer
+					// now, and a transcript arriving after it would sit under a sentence saying there is none.
+					if (read) {
+						this.#transcriptReads.delete(frame.requestId);
+						read.loading = false;
+						if (frame.subagentTranscript.ok) read.entries = frame.subagentTranscript.entries;
+						else read.failure = frame.subagentTranscript.reason;
+					}
 				}
 				if (frame.scheduler) this.scheduler = frame.scheduler;
 				if (frame.secrets) {

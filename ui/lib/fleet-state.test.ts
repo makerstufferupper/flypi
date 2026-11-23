@@ -9,10 +9,11 @@
  * The transport fake is copied from `ui/app.test.ts:22-37` rather than imported: that file is the harness
  * every other UI test shares, and it stays untouched.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { FlypiAppState } from "./app-state.svelte.ts";
-import type { ClientCommand, FleetRow, ServerFrame, SubagentsSnapshot } from "../../src/server/protocol.ts";
+import { FLEET_READ_WAIT_MS, FlypiAppState } from "./app-state.svelte.ts";
+import type { ClientCommand, FleetRow, ServerFrame, SubagentsSnapshot, SubagentTranscript } from "../../src/server/protocol.ts";
+import type { RenderedMessage } from "../../src/shared/transcript.ts";
 import type { Transport } from "./client.ts";
 
 type Signal = ServerFrame | { type: "connected" } | { type: "disconnected" };
@@ -46,6 +47,16 @@ const sent = (transport: FakeTransport, type: string): ClientCommand[] =>
 /** Commands of one type, with that command's own fields readable (no cast at each call site). */
 const sentOf = <T extends ClientCommand["type"]>(transport: FakeTransport, type: T): Extract<ClientCommand, { type: T }>[] =>
 	transport.sent.filter((command): command is Extract<ClientCommand, { type: T }> => command.type === type);
+
+/** Every drilldown read the page has put on the wire, in order. */
+const transcriptReads = (transport: FakeTransport) => sentOf(transport, "subagentTranscript");
+
+const said = (text: string): RenderedMessage[] => [{ role: "assistant", blocks: [{ kind: "text", text }] }];
+
+/** The answer to a row's read, as the resource dispatcher sends it: the request id and no conversation. */
+function answerTranscript(transport: FakeTransport, requestId: string, answer: SubagentTranscript): void {
+	transport.emit({ type: "result", requestId, subagentTranscript: answer });
+}
 
 /** The conversations the page told the server to follow (`resume`) or let go (`unsubscribe`), in order. */
 const edges = (transport: FakeTransport, type: "resume" | "unsubscribe"): string[] =>
@@ -331,5 +342,191 @@ describe("the fleet is read on attach and never on an ack", () => {
 		expect(edges(transport, "unsubscribe")).toEqual(["c1"]);
 		expect(app.fleet).toBeUndefined(); // c2 is on screen now, and it has asked for nothing of its own
 		expect(app.chats[0]!.fleet?.agents.a1?.status).toBe("running");
+	});
+});
+
+/**
+ * The drilldown read (T46.6.2): which conversation is asked, which row the answer lands on, and when the page
+ * stops waiting. Three facts drive it, all of them measured rather than assumed:
+ *
+ * - **the answer names no conversation** (`src/server/resources-server.ts:282-300` answers through the same
+ *   generic dispatcher as `subagents`), so the request id is the only thing that can route a late reply to the
+ *   row that asked instead of to whatever is on screen — and `§Spike` measured that agent ids do not cross
+ *   conversations, so a wrong-routed answer reads as a vanished agent at best;
+ * - **a child's transcript is a file read, not a stream**: there is nothing to keep open and nothing to send
+ *   back, which is why one row asks once and a re-open re-reads nothing;
+ * - **no ack, no replay, no frame is owed** (`§T46.5.4`), so a read that never answers would leave the row
+ *   saying "reading…" for the rest of the session. The page owns the wait.
+ */
+describe("a subagent transcript is read once, on its own conversation", () => {
+	afterEach(() => vi.useRealTimers());
+
+	/** The page on one conversation, with a fleet of two openable rows pushed onto it. */
+	function openOne(): { app: FlypiAppState; transport: FakeTransport } {
+		const transport = new FakeTransport();
+		const app = new FlypiAppState(transport);
+		app.watch();
+		transport.emit({ type: "connected" });
+		transport.emit({ type: "result", requestId: "r1", conversationId: "c1", sessionPath: "/tmp/a.jsonl" });
+		return { app, transport };
+	}
+
+	it("asks for the row's own conversation, named by conversation id and agent id", () => {
+		const { app, transport } = openOne();
+		app.toggleFleetTranscript("a1");
+
+		const reads = transcriptReads(transport);
+		expect(reads).toHaveLength(1);
+		expect(reads[0]!.agentId).toBe("a1");
+		// The chat's own row id (`chat-N`) is not a conversation; a read that carried it is refused outright.
+		expect(reads[0]!.conversationId).toBe("c1");
+		expect(reads[0]!.conversationId).not.toBe(app.activeChatId);
+		expect(reads[0]!.requestId).toBeTruthy();
+	});
+
+	// The bug class the spike found for controls, in the read half: agent ids do not cross conversations, and
+	// the answer names none, so only the request id says whose row this was.
+	it("lands a late answer on the chat that asked, not the one now on screen", () => {
+		const { app, transport } = openTwo();
+		// Ask while c1 is on screen, then leave it: the read is still in flight.
+		app.openSession("/tmp/a.jsonl");
+		expect(app.activeChatId).toBe(app.chats[0]!.id);
+		app.toggleFleetTranscript("a1");
+		const requestId = transcriptReads(transport).at(-1)!.requestId!;
+
+		app.openSession("/tmp/b.jsonl");
+		expect(app.activeChatId).toBe(app.chats[1]!.id); // control: the other conversation is on screen now
+
+		answerTranscript(transport, requestId, { ok: true, agentId: "a1", entries: said("listed the files") });
+
+		const asked = app.chats[0]!.fleetTranscripts?.a1;
+		expect(asked?.loading).toBe(false);
+		expect((asked?.entries ?? [])[0]?.blocks).toEqual([{ kind: "text", text: "listed the files" }]);
+		// The chat on screen never asked and gains nothing: no read, no open row, nothing for the panel to paint.
+		expect(app.chats[1]!.fleetTranscripts).toBeUndefined();
+		expect(app.fleetTranscript("a1")).toBeUndefined();
+	});
+
+	// One row asked about is a file opened on the server; a row the operator opened, closed and opened again is
+	// the same file. Asking twice is a second read of bytes that cannot have changed underneath the page.
+	it("reads a row once, and shows what came back when the row is opened again", () => {
+		const { app, transport } = openOne();
+		app.toggleFleetTranscript("a1");
+		const requestId = transcriptReads(transport).at(-1)!.requestId!;
+		expect(app.fleetTranscript("a1")?.loading).toBe(true);
+		// Open is visible before the answer arrives — the region has to say it is waiting.
+		expect(transcriptReads(transport)).toHaveLength(1);
+
+		answerTranscript(transport, requestId, { ok: true, agentId: "a1", entries: said("done") });
+		expect(app.fleetTranscript("a1")?.loading).toBe(false);
+		expect(app.fleetTranscript("a1")?.entries).toHaveLength(1);
+
+		app.toggleFleetTranscript("a1"); // close
+		expect(app.fleetTranscript("a1")).toBeUndefined();
+		expect(transcriptReads(transport)).toHaveLength(1); // closing asked for nothing
+
+		app.toggleFleetTranscript("a1"); // and open again
+		expect(transcriptReads(transport)).toHaveLength(1); // zero re-reads
+		expect(app.fleetTranscript("a1")?.entries).toHaveLength(1);
+	});
+
+	// A second row is its own read, and its own answer: one row's entries must not answer for another's.
+	it("keeps each row's read its own", () => {
+		const { app, transport } = openOne();
+		app.toggleFleetTranscript("a1");
+		app.toggleFleetTranscript("b2");
+		expect(transcriptReads(transport).map((read) => read.agentId)).toEqual(["a1", "b2"]);
+
+		answerTranscript(transport, transcriptReads(transport)[0]!.requestId!, { ok: true, agentId: "a1", entries: said("mine") });
+		expect(app.fleetTranscript("a1")?.entries).toHaveLength(1);
+		expect(app.fleetTranscript("b2")?.loading).toBe(true);
+		expect(app.fleetTranscript("b2")?.failure).toBeUndefined();
+	});
+
+	// Each reason is a different fact about the child — gone, never kept, kept and unopenable — and the page
+	// must not smooth them into one sentence. The wording is `fleet-view.ts`'s, tested there; what is pinned
+	// here is that the reason survives the frame.
+	it.each(["unknown-agent", "no-transcript", "unreadable"] as const)("keeps the %s reason distinct", (reason) => {
+		const { app, transport } = openOne();
+		app.toggleFleetTranscript("a1");
+		answerTranscript(transport, transcriptReads(transport).at(-1)!.requestId!, { ok: false, agentId: "a1", reason });
+		expect(app.fleetTranscript("a1")).toMatchObject({ loading: false, failure: reason, entries: [] });
+	});
+
+	// Nothing owes the page an answer (`§T46.5.4`: no ack, no replay-finished frame), so the wait is the page's
+	// own, and it is bounded: the row stops saying "reading…" rather than saying it forever.
+	it("stops waiting after its own bound and says nothing answered", () => {
+		vi.useFakeTimers();
+		const { app, transport } = openOne();
+		app.toggleFleetTranscript("a1");
+
+		vi.advanceTimersByTime(FLEET_READ_WAIT_MS - 1);
+		expect(app.fleetTranscript("a1")?.loading).toBe(true); // the bound is a bound, not a hunch
+
+		vi.advanceTimersByTime(1);
+		expect(app.fleetTranscript("a1")).toMatchObject({ loading: false, failure: "no-answer" });
+		// And it asks nothing further: no retry, no second request.
+		expect(transcriptReads(transport)).toHaveLength(1);
+	});
+
+	// The wait is a bound, not a bomb: once the row has its answer, the timer that was set for it has nothing
+	// left to retire, and firing must not touch what arrived. Otherwise a read that answered in 20 ms would be
+	// rewritten to "nothing answered" ten seconds after the operator stopped looking at it.
+	it("leaves an answered row alone when its wait expires", () => {
+		vi.useFakeTimers();
+		const { app, transport } = openOne();
+		app.toggleFleetTranscript("a1");
+		answerTranscript(transport, transcriptReads(transport).at(-1)!.requestId!, { ok: true, agentId: "a1", entries: said("four files") });
+
+		vi.advanceTimersByTime(FLEET_READ_WAIT_MS * 2);
+		expect(app.fleetTranscript("a1")).toMatchObject({ loading: false });
+		expect(app.fleetTranscript("a1")?.failure).toBeUndefined(); // no "nothing answered" over a good answer
+		expect(app.fleetTranscript("a1")!.entries).toHaveLength(1);
+	});
+
+	// The frame and the wait both write the same row; whichever lands first is the answer. A late frame that
+	// overwrote "nothing answered" would put a transcript on screen under a sentence saying there is none.
+	it("drops a frame that arrives after the wait expired", () => {
+		vi.useFakeTimers();
+		const { app, transport } = openOne();
+		app.toggleFleetTranscript("a1");
+		const requestId = transcriptReads(transport).at(-1)!.requestId!;
+
+		vi.advanceTimersByTime(FLEET_READ_WAIT_MS);
+		answerTranscript(transport, requestId, { ok: true, agentId: "a1", entries: said("too late") });
+
+		expect(app.fleetTranscript("a1")).toMatchObject({ loading: false, failure: "no-answer", entries: [] });
+		// The expired read is retired: closing and re-opening shows the same sentence and asks for nothing.
+		app.toggleFleetTranscript("a1"); // close
+		expect(transcriptReads(transport)).toHaveLength(1);
+		app.toggleFleetTranscript("a1"); // and open again
+		expect(transcriptReads(transport)).toHaveLength(1);
+		expect(app.fleetTranscript("a1")?.failure).toBe("no-answer");
+	});
+
+	// A rebind rebuilds everything bound to the forgotten conversation (`#resetChat`), and an open transcript
+	// is one of them: the agent ids described a conversation that no longer exists.
+	it("drops the open transcript when the conversation is rebound", () => {
+		const { app, transport } = openOne();
+		const chat = app.chats[0]!;
+		app.toggleFleetTranscript("a1");
+		expect(chat.fleetTranscripts?.a1?.open).toBe(true); // control
+
+		transport.emit({ type: "error", message: "unknown conversation c1", code: "unknownConversation", conversationId: "c1" });
+		const reopened = sentOf(transport, "switchSession").at(-1)!;
+		transport.emit({ type: "result", requestId: reopened.requestId!, conversationId: "c9", sessionPath: "/tmp/a.jsonl" });
+
+		expect(chat.conversationId).toBe("c9"); // control: the rebind happened
+		expect(chat.fleetTranscripts).toBeUndefined();
+		expect(app.fleetTranscript("a1")).toBeUndefined();
+	});
+
+	it("does nothing when there is no conversation on screen", () => {
+		const transport = new FakeTransport();
+		const app = new FlypiAppState(transport);
+		expect(app.chats).toHaveLength(0);
+		expect(() => app.toggleFleetTranscript("a1")).not.toThrow();
+		expect(transcriptReads(transport)).toHaveLength(0);
+		expect(app.fleetTranscript("a1")).toBeUndefined();
 	});
 });

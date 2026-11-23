@@ -2,10 +2,11 @@
 	import type { FlypiAppState } from "./lib/app-state.svelte.ts";
 	import type { FlypiThinkingLevel } from "../src/agent/runtime.ts";
 	import { base64Of, isImage, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS } from "../src/shared/attachments.ts";
-	import { renderMarkdown } from "../src/shared/markdown.ts";
-	import { compact, formatUsage, type RenderedBlock, type RenderedMessage } from "../src/shared/transcript.ts";
+	import { compact, type RenderedMessage } from "../src/shared/transcript.ts";
 	import { formatRate, speedsOf } from "../src/shared/metrics.ts";
 	import { FollowNewest } from "./lib/follow.ts";
+	import { spoken } from "./lib/blocks.ts";
+	import MessageBody from "./MessageBody.svelte";
 
 	let { app }: { app: FlypiAppState } = $props();
 
@@ -26,9 +27,11 @@
 	}
 
 	// This panel is the conversation: what was said and what came back. Thinking and tool output are
-	// the machinery behind it, and live in the activity panel (ui/ActivityPanel.svelte).
-	function spoken(message: RenderedMessage): RenderedBlock[] {
-		return message.blocks.filter((block) => block.kind === "text" || block.kind === "image");
+	// the machinery behind it, and live in the activity panel (ui/ActivityPanel.svelte). Which blocks that
+	// "what was said" is belongs to `ui/lib/blocks.ts` — shared with the subagent drilldown, which renders the
+	// same message shape off a file — and the layout itself is `ui/MessageBody.svelte`.
+	function saysSomething(message: RenderedMessage): boolean {
+		return spoken(message.blocks).length > 0;
 	}
 
 	function send() {
@@ -165,15 +168,6 @@
 	}
 </script>
 
-{#snippet blocks(items: RenderedBlock[])}
-	{#each items as block}
-		{#if block.kind === "text"}
-			<div class="markdown">{@html renderMarkdown(block.text)}</div>
-		{:else if block.kind === "image"}
-			<img class="attachment-image" src={`data:${block.mimeType};base64,${block.data}`} alt="attachment" loading="lazy" />
-		{/if}
-	{/each}
-{/snippet}
 
 <section class="chat" aria-label="Chat">
 	{#if app.protocolMismatch}
@@ -194,13 +188,9 @@
 
 	<ol class="messages" bind:this={list} onscroll={onScroll}>
 		{#each app.transcript.messages as message}
-			{#if spoken(message).length}
+			{#if saysSomething(message)}
 				<li class="msg" data-role={message.role}>
-					<span class="role">{message.role}</span>
-					{#if message.usage}
-						<span class="usage" data-role="usage">{formatUsage(message.usage)}</span>
-					{/if}
-					{@render blocks(spoken(message))}
+					<MessageBody {message} />
 					<!-- Forking belongs on the answer it starts from, and only on answers: a prompt would
 					     carry nothing. The seq is the identity this message arrived with, so the server
 					     branches at this exact message, not at a position either side counted. -->
@@ -219,10 +209,9 @@
 			{/if}
 		{/each}
 
-		{#if app.transcript.streaming && spoken(app.transcript.streaming).length}
+		{#if app.transcript.streaming && saysSomething(app.transcript.streaming)}
 			<li class="msg streaming" data-role={app.transcript.streaming.role}>
-				<span class="role">{app.transcript.streaming.role}</span>
-				{@render blocks(spoken(app.transcript.streaming))}
+				<MessageBody message={app.transcript.streaming} />
 			</li>
 		{/if}
 	</ol>

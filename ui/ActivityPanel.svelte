@@ -1,11 +1,12 @@
 <script lang="ts">
 	import type { FlypiAppState } from "./lib/app-state.svelte.ts";
 	import { FollowNewest } from "./lib/follow.ts";
-	import { fleetGroups, fleetNodeKey, fleetRowText, workflowLine, type FleetNode } from "./lib/fleet-view.ts";
+	import { fleetGroups, fleetNodeKey, fleetRowText, openable, transcriptLine, workflowLine, type FleetNode } from "./lib/fleet-view.ts";
 	import { formatCache, type RenderedMessage, type Transcript, type ToolCard } from "../src/shared/transcript.ts";
 	import { nextPhase, type GoalAction, type GoalPhase } from "../src/shared/goal-phase.ts";
 	import type { TaskItem, TaskStatus } from "../src/agent/goals.ts";
 	import type { FleetRow } from "../src/server/protocol.ts";
+	import MessageBody from "./MessageBody.svelte";
 
 	// `GOAL_TOOL`/`TASK_TOOL` in `src/agent/goals.ts`, spelled out rather than imported: that module reads
 	// `node:crypto` and `node:fs`, and this component is in the browser bundle. Only its types come over.
@@ -200,10 +201,14 @@
 
 </script>
 
-<!-- One row of the fleet: its name, what it has done, and — when the host cannot reach it — why. Nothing here
-     answers a click, and the only thing a row can open is the list of its own children. -->
+<!-- One row of the fleet: its name, what it has done, and — when the host can reach neither its controls nor
+     its transcript — why. A row the operator can open gets one button, and opening it puts that agent's own
+     transcript under the row: read-only, and in the conversation's own message layout (`ui/MessageBody.svelte`),
+     because `subagentTranscript` answers in the page's own message shape rather than a second one. Nothing here
+     can steer, stop or answer the agent — that is T46.6.3. -->
 {#snippet fleetRow(row: FleetRow, children: FleetNode[])}
 	{@const text = fleetRowText(row)}
+	{@const read = app.fleetTranscript(row.id)}
 	<li data-agent={row.id} data-kind={row.type} data-status={row.status}>
 		<span class="fleet-title">{text.title}</span>
 		<!-- The gap between the two spans is text, not styling: as `content:` in `ui/app.css` it went unseen by a
@@ -211,8 +216,46 @@
 		     meta has always been real text, so this one is too, hidden from the accessible name. -->
 		<span class="fleet-sep" aria-hidden="true"> · </span>
 		<span class="fleet-meta">{text.meta}</span>
+		{#if openable(row)}
+			<!-- A `<button>` so it is reachable, focusable and spoken by its own name: the row is a list item, and
+			     a click handler on that would be a control with no keyboard route and no name. The name names the
+			     agent it opens, not the row, because two rows of one type differ only by what they were told to do. -->
+			<button
+				type="button"
+				class="fleet-open"
+				data-role="fleet-open"
+				aria-expanded={read !== undefined}
+				aria-label={`Open transcript for ${text.title}`}
+				onclick={() => app.toggleFleetTranscript(row.id)}
+			>transcript</button>
+		{/if}
 		{#if text.noControlReason}
 			<p class="fleet-nocontrol">{text.noControlReason}</p>
+		{/if}
+		{#if text.noTranscriptReason}
+			<!-- Decision 5: the rows that persist nothing get the reason, not a control. There is no request
+			     behind this sentence and no click to make one — a button that always led to an empty panel would
+			     teach the operator to distrust the panel. -->
+			<p class="fleet-notranscript" data-role="fleet-notranscript">{text.noTranscriptReason}</p>
+		{/if}
+		{#if read}
+			{@const line = transcriptLine(read)}
+			<!-- Inline under the row it belongs to, so the answer stays next to the thing it answers, and inside
+			     the row so the list stays keyed the way it was (`fleetNodeKey`): an open `<details>` above this
+			     must survive a frame that sorts a new row in front of it (T46.5 live, live L11). -->
+			<div class="fleet-transcript" data-role="fleet-transcript" data-agent={row.id}>
+				{#if line}
+					<p class="fleet-transcript-line" data-role="transcript-line">{line}</p>
+				{:else}
+					<ol class="fleet-transcript-list" data-role="transcript-entries">
+						{#each read.entries as message}
+							<li class="msg" data-role={message.role}>
+								<MessageBody {message} />
+							</li>
+						{/each}
+					</ol>
+				{/if}
+			</div>
 		{/if}
 		{#if children.length}
 			<ul class="fleet-children">
@@ -283,7 +326,8 @@
 	{#if availability === "available"}
 		<!-- The fleet is not a transcript block, so it is its own section rather than another `Entry` (D2):
 		     the activity count, the follow-newest scroll and the peek line keep answering to the turn alone.
-		     A row says in words which controls it lacks; none of them has one (decision 6, T46.6). -->
+		     A row that cannot be opened says so in words; one that can has a single button, and it opens a
+		     transcript nobody can write into from here. -->
 		<section class="fleet-block" data-role="fleet-block">
 			<h2>Subagents</h2>
 			{#if fleet.length}
