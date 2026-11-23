@@ -13,9 +13,11 @@ import { extname, resolve } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { TSchema } from "typebox";
 import { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES } from "../shared/attachments.ts";
+import { flypiEventBus } from "../agent/bus.ts";
 import { parsePath, VIEW_PATHS } from "../shared/views.ts";
 import { PROTOCOL_VERSION, encodeFrame, parseClientCommand, type InterruptedRun, type PiVersions, type ResultFrame, type SchedulerSnapshot, type ServerFrame } from "./protocol.ts";
 import { commandTargets, refusal, resourceEntries, type ResourceEntry } from "./resources-server.ts";
+import { controlSubagent } from "./subagent-control.ts";
 import { mcpStatus } from "../agent/mcp-status.ts";
 import { signIn, submitRedirect } from "../agent/mcp-signin.ts";
 import type { PiInfo } from "../daemon/pi.ts";
@@ -138,6 +140,11 @@ export async function startFlypiServer(options: FlypiServerOptions): Promise<Fly
 		// address come off the parsed command, and the file is the row's own (`src/server/session-registry.ts`) —
 		// adding this read cost no `case` here, because the dispatcher is generic.
 		subagentTranscript: (conversationId, agentId) => registry.subagentTranscript(conversationId, agentId),
+		// The first thing flypi asks a plugin to *do*, and still no `case`: the two control commands dispatch as writes
+		// of the same generic table. The bus is the process-wide singleton every conversation was handed a view of
+		// (`src/agent/runtime.ts:174`), so `emitTo` reaches exactly the conversation the row's own frame named — which
+		// is the whole of decision 9, and why the id comes off the command rather than out of the registry.
+		subagentControl: (request) => controlSubagent(flypiEventBus(), request),
 	});
 	const resourceCommands = commandTargets({ ...builtResources, ...options.resources });
 

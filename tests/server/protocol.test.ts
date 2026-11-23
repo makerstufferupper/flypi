@@ -9,6 +9,8 @@ import {
 	FleetRowSchema,
 	parseClientCommand,
 	PROTOCOL_VERSION,
+	SubagentStopCommand,
+	SubagentSteerCommand,
 	SubagentTranscriptEntry,
 	SubagentsFrame,
 	SubagentsSnapshot,
@@ -88,6 +90,10 @@ const commands: ClientCommand[] = [
 	// The drilldown read (T46.6.1): one agent's own transcript, addressed by the pair that identifies the row.
 	// **No path is on this command** — the server resolves the agent id to the file, so a client cannot name one.
 	{ type: "subagentTranscript", conversationId: "c1", agentId: "agent-1", requestId: "r25" },
+	// The two controls (T46.6.3): the same pair that identifies the row, and nothing else. Both mutate, which is
+	// why a steer carries a message and a stop carries nothing beyond the address.
+	{ type: "subagentStop", conversationId: "c1", agentId: "agent-1", requestId: "r26" },
+	{ type: "subagentSteer", conversationId: "c1", agentId: "agent-1", message: "the failure is in the fixture, not your change", requestId: "r27" },
 ];
 
 describe("protocol: client commands round-trip through the schemas", () => {
@@ -685,6 +691,91 @@ describe("protocol: the subagentTranscript command and its result field", () => 
 		const backOnThePage: RenderedMessage = onTheWire;
 		const whole: SubagentTranscript = { ok: true, agentId: "agent-1", entries: [backOnThePage] };
 		expect(whole.ok).toBe(true);
+	});
+});
+
+/**
+ * The two controls (T46.6.3): `subagentStop` and `subagentSteer`, answered on the `subagentControl` field.
+ *
+ * What is pinned here is the frame, not the bus round trip (`tests/server/subagent-control.test.ts` owns that):
+ * the address is the **same pair** the drilldown read uses — a conversation plus a row of it, with no path on
+ * either command (`sessionFile` is store-only since T46.6.1b, and `FleetRowSchema` refuses it on the way out) —
+ * and the outcome is one of exactly two shapes with a closed union of five reasons on the refusing one. The
+ * `message` on a refusal is the host's own sentence (`Agent is owned by another agent or workflow`), which is
+ * why it is a string the page shows rather than one more code: an operator needs the reason the extension
+ * actually gave, and `src/server/subagent-control.ts` keeps it verbatim.
+ */
+describe("protocol: stopping and steering one subagent", () => {
+	const result = (subagentControl: unknown) => ({ type: "result", requestId: "r26", subagentControl });
+	const codes = ["owned", "not-found", "not-running", "bad-request", "no-answer"] as const;
+
+	it("addresses a control by conversation and agent id, and refuses a command that names neither", () => {
+		expect(parseClientCommand('{"type":"subagentStop","conversationId":"c1","agentId":"a-1","requestId":"r26"}').ok).toBe(true);
+		for (const raw of [
+			'{"type":"subagentStop"}',
+			// Half an address is the wrong conversation or the wrong agent, and `emitTo` cannot guess which.
+			'{"type":"subagentStop","conversationId":"c1"}',
+			'{"type":"subagentStop","agentId":"a-1"}',
+			'{"type":"subagentStop","conversationId":"","agentId":"a-1"}',
+			'{"type":"subagentStop","conversationId":"c1","agentId":7}',
+			// A steer without its message is a control that mutates nothing, said as a success.
+			'{"type":"subagentSteer","conversationId":"c1","agentId":"a-1"}',
+			'{"type":"subagentSteer","conversationId":"c1","agentId":"a-1","message":""}',
+			`{"type":"subagentSteer","conversationId":"c1","agentId":"a-1","message":"${"x".repeat(8_001)}"}`,
+		]) {
+			expect(parseClientCommand(raw).ok, raw).toBe(false);
+		}
+		// Whitespace is not empty *here*: `$SA` is the one that decides what counts as a message
+		// (`Steer message must be a non-empty string`), and the operator reads its words rather than flypi's guess.
+		expect(parseClientCommand('{"type":"subagentSteer","conversationId":"c1","agentId":"a-1","message":"   "}').ok).toBe(true);
+	});
+
+	it("declares no path field on either command, because the row is the address", () => {
+		// The whole declared list, so a path field cannot be added to one of them without this row failing.
+		expect(Object.keys(SubagentStopCommand.properties).sort()).toEqual(["agentId", "conversationId", "requestId", "type"]);
+		expect(Object.keys(SubagentSteerCommand.properties).sort()).toEqual(["agentId", "conversationId", "message", "requestId", "type"]);
+		// And a client that invents a path anyway has it ignored rather than read: the control's address is the
+		// pair, and `sessionFile` is store-only since T46.6.1b (`FleetRowSchema` refuses it on the way out, and
+		// `sessionFileIn` still refuses a client-named child path for the commands that take one).
+		const invented = parseClientCommand('{"type":"subagentStop","conversationId":"c1","agentId":"a-1","sessionFile":"/home/operator/.flypi/sessions/child.jsonl"}');
+		expect(invented.ok).toBe(true);
+		if (invented.ok) expect("sessionFile" in (invented.command as { conversationId: string })).toBe(true);
+	});
+
+	it("answers a control with the agent it was addressed to and whether it settled", () => {
+		for (const settled of [true, false]) {
+			expect(checkServerFrame(result({ ok: true, agentId: "a-1", settled })).ok, `settled: ${settled}`).toBe(true);
+		}
+		// Half an outcome is not an outcome: without `settled` the page cannot tell "stopped" from "asked, still
+		// unwinding", and it must never guess the first.
+		expect(checkServerFrame(result({ ok: true, agentId: "a-1" })).ok).toBe(false);
+		expect(checkServerFrame(result({ ok: true })).ok).toBe(false);
+		// A success cannot carry a refusal's fields, and a refusal cannot carry `settled`.
+		expect(checkServerFrame(result({ ok: true, agentId: "a-1", settled: true, code: "not-running", message: "" })).ok).toBe(false);
+		expect(checkServerFrame(result({ ok: false, agentId: "a-1", code: "not-running", message: "x", settled: false })).ok).toBe(false);
+	});
+
+	it("refuses with one of exactly five codes and the host's own words", () => {
+		for (const code of codes) {
+			expect(checkServerFrame(result({ ok: false, agentId: "a-1", code, message: "Agent is owned by another agent or workflow" })).ok, code).toBe(true);
+		}
+		// A sixth code is one the page has no sentence for; the host's sentence alone is worse, because the page
+		// would have to parse prose to know which outcome it is rendering.
+		for (const code of ["permission-denied", "Agent not found", "unknown"]) {
+			expect(checkServerFrame(result({ ok: false, agentId: "a-1", code, message: "x" })).ok, code).toBe(false);
+		}
+		expect(checkServerFrame(result({ ok: false, agentId: "a-1", code: "no-answer" })).ok).toBe(false);
+		// The `message` is what the operator reads, so a refusal with no reason says nothing; the empty string is
+		// reserved for a reply that carried none (`src/server/subagent-control.ts`).
+		expect(checkServerFrame(result({ ok: false, agentId: "a-1", message: "x" })).ok).toBe(false);
+	});
+
+	it("keeps the refusal sentence out of the success arm, and a stack out of both", () => {
+		const refused = { ok: false, agentId: "a-1", code: "owned", message: "Agent is owned by another agent or workflow" };
+		expect(checkServerFrame(result(refused)).ok).toBe(true);
+		// A stack is not refused by the schema — it is a string — so what holds is the smaller claim: the frame has
+		// one field for the reason, and `tests/server/subagent-control.test.ts` pins that it is the host's sentence.
+		expect(Object.keys(refused).sort()).toEqual(["agentId", "code", "message", "ok"]);
 	});
 });
 

@@ -17,7 +17,8 @@ import { FlypiConfigError } from "../agent/runtime.ts";
 import { mcpStatus } from "../agent/mcp-status.ts";
 import type { FlypiPaths } from "../agent/paths.ts";
 import { COMMAND_TO_RESOURCE, RESOURCES, type ResourceName } from "../shared/resources.ts";
-import type { ClientCommand, PiVersions, SchedulerSnapshot, SubagentTranscript, SubagentsSnapshot } from "./protocol.ts";
+import type { ClientCommand, PiVersions, SchedulerSnapshot, SubagentControl, SubagentTranscript, SubagentsSnapshot } from "./protocol.ts";
+import type { SubagentControlRequest } from "./subagent-control.ts";
 import type { MemoryApi } from "./memory-api.ts";
 import type { SecretsApi } from "./secrets-api.ts";
 
@@ -98,6 +99,14 @@ export interface ResourceDeps {
 	 * none is ever answered with (`src/server/session-registry.ts`, `.scratch/plans/t46-6-plan.md` decision 3).
 	 */
 	subagentTranscript?: (conversationId: string, agentId: string) => SubagentTranscript;
+	/**
+	 * Stop or steer one subagent (T46.6.3). The **first write here that speaks to a plugin** rather than to a file:
+	 * the two commands are `src/server/subagent-control.ts`'s over the extension bus, and they carry the same pair
+	 * the two reads above do, because an agent id means one thing in one conversation and nothing in another.
+	 * Outcome-or-refusal is the answer (`SubagentControl`), so this is not a snapshot and the field it replies on
+	 * is not a resource's — an action's, like `revealSecret`'s `revealed`.
+	 */
+	subagentControl?: (request: SubagentControlRequest) => Promise<SubagentControl>;
 	secrets?: SecretsApi;
 	memory?: MemoryApi;
 }
@@ -142,7 +151,15 @@ async function agentTypesSnapshot(paths: FlypiPaths, imported?: AgentImportRepor
 }
 
 /** The ten built-in resources, from the shared table's command names and this process's `deps`. */
-export function resourceEntries(deps: ResourceDeps): Record<ResourceName, BuiltInResourceEntry> {
+/**
+ * The built-in table: one entry per `RESOURCES` name — `tsc` refuses the literal below if one is missing — plus
+ * the entry the table cannot name, `subagentControl`, which is a command pair with no read and an outcome for an
+ * answer (`src/server/subagent-control.ts`). It rides the same dispatcher because `writes` is what a dispatcher
+ * needs; it is not in `RESOURCES` because that table is the list of snapshots a panel reads and writes.
+ */
+export type BuiltInResources = Record<ResourceName | "subagentControl", BuiltInResourceEntry>;
+
+export function resourceEntries(deps: ResourceDeps): BuiltInResources {
 	// The commands and fields come from RESOURCES (src/shared/resources.ts), so the dispatcher and the
 	// protocol cannot drift; only the two commands the table cannot name (rollbackPi, piCheck) are added below.
 	return {
@@ -297,6 +314,33 @@ export function resourceEntries(deps: ResourceDeps): Record<ResourceName, BuiltI
 				read: (command) => {
 					const asked = command as CommandOf<"subagentTranscript">;
 					return deps.subagentTranscript!(asked.conversationId, asked.agentId);
+				},
+			},
+		},
+		// Not a resource in `src/shared/resources.ts`: it has no read, and its answer is an outcome rather than a
+		// snapshot. The dispatcher still routes it — a `writes` list is a `writes` list — which is what keeps
+		// `src/server/index.ts` free of a routing arm for the first control pair on the protocol.
+		subagentControl: {
+			field: "subagentControl",
+			writes: ["subagentStop", "subagentSteer"],
+			impl: {
+				// Optional in `deps` for the same reason the two reads above are: the command-coverage test builds
+				// this table with `paths` and `reloadExtensions` alone. A process with no conversations refuses in a
+				// sentence rather than waiting 20 s for an extension it never had.
+				available: () => deps.subagentControl !== undefined,
+				unavailable: {
+					read: "this flypi process has no subagents to control — `flypi start` serves the conversations that have one",
+					write: "this flypi process has no subagents to control — `flypi start` serves the conversations that have one",
+				},
+				// One entry for both verbs, so the address they carry cannot drift; only the message differs, and it
+				// is present because the schema of the command that arrived says so.
+				apply: (command) => {
+					const asked = command as CommandOf<"subagentStop"> | CommandOf<"subagentSteer">;
+					return deps.subagentControl!(
+						asked.type === "subagentSteer"
+							? { verb: "steer", conversationId: asked.conversationId, agentId: asked.agentId, message: asked.message }
+							: { verb: "stop", conversationId: asked.conversationId, agentId: asked.agentId },
+					);
 				},
 			},
 		},

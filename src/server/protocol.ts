@@ -686,6 +686,89 @@ export const SubagentTranscriptCommand = Type.Object({
 });
 
 /**
+ * Why the host refused to control one agent, as a closed union so the page renders each without parsing prose.
+ *
+ * Four of the five are `$SA` 0.26.2's own refusals, mapped from the sentence it answered with
+ * (`src/server/subagent-control.ts` keeps the mapping beside the strings): `owned` is `Agent is owned by
+ * another agent or workflow`, `not-found` is `Agent not found`, `not-running` is `Agent is not running`, and
+ * `bad-request` is either validation string (`Steer message must be a non-empty string`, `settleTimeoutMs must
+ * be a number of milliseconds`). The fifth is flypi's own: **nothing answered**, which is what an conversation
+ * without the extension looks like (§Spike row 2: silence, not an error).
+ *
+ * `no-answer` is deliberately **not** a failure and `not-running` deliberately **not** a success — one says the
+ * agent may have stopped anyway, the other that it had already finished. They are different codes because the
+ * sentence each needs is different, and the words a page shows are `ui/lib/fleet-view.ts`'s.
+ *
+ * A refusal the extension authors tomorrow maps to `bad-request`, the one code whose text passes the host's own
+ * `message` through: an unmapped sentence is then told as it was said rather than as a wrong specific reason.
+ */
+const SubagentControlCode = Type.Union([
+	Type.Literal("owned"),
+	Type.Literal("not-found"),
+	Type.Literal("not-running"),
+	Type.Literal("bad-request"),
+	Type.Literal("no-answer"),
+]);
+
+/**
+ * What a control did: it was accepted, or the host refused it.
+ *
+ * `settled` is **not** a success flag. A stop's reply waits for the agent's own tree to quiesce (`$SA`'s
+ * `waitForSettled`, 5 s default, 60 s clamp; the spike measured 628 ms for a child that had to unwind), and
+ * `settled: false` on a success means the bound passed with something still running — asked, not yet stopped.
+ * A steer has nothing to settle, so it answers `false` and is a success all the same (`{"success":true}` with
+ * no `data`, `cross-extension-rpc.ts:151-161`).
+ *
+ * `message` is the refusal as the extension worded it, kept **verbatim** — an operator needs the real reason, and
+ * the five sentences differ in what to do next. It can never be a stack: `$SA` answers `error: err?.message`
+ * (`cross-extension-rpc.ts:68`), so there is one string here and it is the host's sentence. Like
+ * `SubagentTranscript`, both arms are `additionalProperties: false`, so a half outcome (a success with no
+ * `settled`, a refusal with no `code`) is a refused frame rather than a page guessing at one.
+ */
+export const SubagentControl = Type.Union([
+	Type.Object({ ok: Type.Literal(true), agentId: Id, settled: Type.Boolean() }, { additionalProperties: false }),
+	Type.Object({ ok: Type.Literal(false), agentId: Id, code: SubagentControlCode, message: Type.String() }, { additionalProperties: false }),
+]);
+
+export type SubagentControl = Static<typeof SubagentControl>;
+/** The five refusal codes, derived from the answer rather than declared a third time. */
+export type SubagentControlCode = Extract<SubagentControl, { ok: false }>["code"];
+
+/**
+ * Stop one subagent, and steer it with one message. **Commands, not reads** — they mutate an agent that is
+ * running — and answered with one `subagentControl` frame either way.
+ *
+ * The address is the same pair the drilldown read uses, and the same rule applies to both: agent ids do not
+ * cross conversations (§Spike: conversation B answers A's id with `Agent not found`), so `conversationId` is
+ * routing and must be the row's own, never the conversation the page happens to be looking at. There is no path
+ * field on either command and none is read: the pair is the whole address, and `sessionFile` is store-only since
+ * T46.6.1b.
+ *
+ * A steer's `message` is bounded but **not** required to be non-blank. `$SA` is the one that decides what counts
+ * as empty (`Steer message must be a non-empty string`), and a page that refused a whitespace message locally
+ * would be substituting its own guess for the host's answer. The panel disables Send while the box is empty
+ * anyway; what reaches here is answered by the host.
+ *
+ * Neither carries `settleTimeoutMs`: flypi lets the extension use its own default and sizes its own wait above
+ * it (`src/server/subagent-control.ts`), so there is no value here for a client to get wrong.
+ */
+export const SubagentStopCommand = Type.Object({
+	type: Type.Literal("subagentStop"),
+	conversationId: Id,
+	agentId: Id,
+	requestId: Type.Optional(RequestId),
+});
+
+export const SubagentSteerCommand = Type.Object({
+	type: Type.Literal("subagentSteer"),
+	conversationId: Id,
+	agentId: Id,
+	/** One line, going to a running agent's context — the same bound a memory body carries. */
+	message: Type.String({ minLength: 1, maxLength: 8_000 }),
+	requestId: Type.Optional(RequestId),
+});
+
+/**
  * Which pi answers, what is on disk to move to, and what the daemon's daily registry answer said (Phase 8.4,
  * docs/pi-upgrades.md). `latest`/`next` are absent until the daemon has asked — the request itself reaches no
  * network, the same rule `packages` follows.
@@ -944,6 +1027,8 @@ export const ClientCommandSchema = Type.Union([
 	ImportSubagentAgentsCommand,
 	SubagentsCommand,
 	SubagentTranscriptCommand,
+	SubagentStopCommand,
+	SubagentSteerCommand,
 	PiVersionsCommand,
 	PiCheckCommand,
 	UsePiCommand,
@@ -1237,6 +1322,8 @@ export const ResultFrame = Type.Object({
 	subagentAgents: Type.Optional(SubagentAgentsSnapshot),
 	subagents: Type.Optional(SubagentsSnapshot),
 	subagentTranscript: Type.Optional(SubagentTranscript),
+	/** The answer to a control: what the host did, or the reason it gave for not doing it. */
+	subagentControl: Type.Optional(SubagentControl),
 	pi: Type.Optional(PiVersions),
 	scheduler: Type.Optional(SchedulerSnapshot),
 	secrets: Type.Optional(SecretsSnapshot),

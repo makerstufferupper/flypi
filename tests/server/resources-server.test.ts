@@ -795,3 +795,138 @@ describe("the subagentTranscript resource is optional in the table and takes the
 		expect(refusal(target.impl, "read")).toBeNull();
 	});
 });
+
+/**
+ * The two controls (T46.6.3): `subagentStop` and `subagentSteer`, dispatched as **writes** of one resource and
+ * answered on the `subagentControl` field.
+ *
+ * The table's half is the shape: both commands reach one entry, both are writes (they mutate an agent, so they
+ * are guarded like a write and refuse with the write's sentence), and the pair plus the message is what the
+ * handler is handed — the bus routing, the generated request id and the five refusal codes are
+ * `tests/server/subagent-control.test.ts`'s.
+ *
+ * Like `subagents` and `subagentTranscript`, the entry is optional in `deps`: the command-coverage test above
+ * builds this whole table with only `paths` and `reloadExtensions`, so a required control path would fail that
+ * test for a reason that looks nothing like this resource. It refuses behind the same `available` guard.
+ */
+describe("the subagent control commands are one write-only resource", () => {
+	/** A throwaway root: `resourceEntries` only keeps the paths in its closures. */
+	const noControls = () => resourceEntries({ paths: flypiPaths(mkdtempSync(join(tmpdir(), "flypi-nocontrol-"))), reloadExtensions: async () => {} });
+
+	it("dispatches both verbs as writes, and refuses in a process that wired no control path", () => {
+		const targets = commandTargets(noControls());
+		for (const type of ["subagentStop", "subagentSteer"] as const) {
+			const target = targets.get(type);
+			expect(target, `${type} is not dispatched as a resource`).toBeDefined();
+			expect(target!.direction, `${type} mutates, so it is guarded as a write`).toBe("write");
+			expect(target!.field).toBe("subagentControl");
+			expect(refusal(target!.impl, "write"), type).toMatch(/no subagent/);
+		}
+	});
+
+	it("hands the control the verb, the address and nothing else", async () => {
+		const asked: unknown[] = [];
+		const entries = resourceEntries({
+			paths: flypiPaths(mkdtempSync(join(tmpdir(), "flypi-control-"))),
+			reloadExtensions: async () => {},
+			subagentControl: (request) => {
+				asked.push(request);
+				return Promise.resolve({ ok: true as const, agentId: request.agentId, settled: request.verb === "stop" });
+			},
+		});
+		const targets = commandTargets(entries);
+		// Two different conversations, so a handler that addressed "the conversation on screen" instead of the one
+		// the command named is caught here: agent ids do not cross conversations, so that control would read as an
+		// agent that vanished rather than as a wrong address (§Spike).
+		const stop: CommandOf<"subagentStop"> = { type: "subagentStop", conversationId: "conv-a", agentId: "agent-2" };
+		const steer: CommandOf<"subagentSteer"> = { type: "subagentSteer", conversationId: "conv-b", agentId: "agent-2", message: "the failure is in the fixture" };
+		// The two verbs are one path, and the discrimination is the only thing that differs: a stop that arrived
+		// as a steer would steer an agent the operator meant to stop, and say it had settled.
+		expect(await targets.get("subagentStop")!.run(stop)).toEqual({ ok: true, agentId: "agent-2", settled: true });
+		expect(await targets.get("subagentSteer")!.run(steer)).toEqual({ ok: true, agentId: "agent-2", settled: false });
+		expect(asked).toEqual([
+			{ verb: "stop", conversationId: "conv-a", agentId: "agent-2" },
+			{ verb: "steer", conversationId: "conv-b", agentId: "agent-2", message: "the failure is in the fixture" },
+		]);
+		// The guard's answer flips with the dep, which is what makes the refusal above a guard and not a stub.
+		expect(refusal(targets.get("subagentStop")!.impl, "write")).toBeNull();
+	});
+});
+
+/**
+ * The controls over a real socket, with the **real** bus and a stand-in for the extension.
+ *
+ * `flypiEventBus().view(conversationId)` is the object a loader is handed (`src/agent/runtime.ts:174`), so
+ * subscribing on it is what `@tintinweb/pi-subagents`' own `registerRpcHandlers` does (§Spike: registration is
+ * ungated, per activation). The frames it answers with are the spike's, quoted from 0.26.2 — the real-extension
+ * proof lives in `.scratch/live/t46-6-spike.md`, not in a unit test. What this row can prove and the unit file
+ * cannot is that `src/server/index.ts` needed no routing arm for a *command* that mutates, and that the result
+ * frame the browser gets is the one `src/server/protocol.ts` declares.
+ */
+describe("stopping and steering reach the bus through the dispatcher", () => {
+	interface Seen {
+		channel: string;
+		conversationId: string;
+		request: { requestId: string; agentId: string; message?: string; settleTimeoutMs?: unknown };
+	}
+
+	/** Answer every control request one conversation receives with `frame`, and remember what was asked. */
+	function standIn(conversationId: string, frames: Record<string, unknown>): { seen: Seen[]; restore(): void } {
+		const view = flypiEventBus().view(conversationId);
+		const seen: Seen[] = [];
+		const unsubscribes = ["stop", "steer"].map((verb) =>
+			view.on(`subagents:rpc:${verb}`, (data) => {
+				const request = data as Seen["request"];
+				seen.push({ channel: `subagents:rpc:${verb}`, conversationId, request });
+				view.emit(`subagents:rpc:${verb}:reply:${request.requestId}`, frames[verb] ?? { success: false, error: "Agent not found" });
+			}),
+		);
+		return { seen, restore: () => { for (const unsubscribe of unsubscribes) unsubscribe(); } };
+	}
+
+	it("answers a stop and a steer sent by a page, and a refusal the host gave", async () => {
+		const h = await harness(toolTurn());
+		const extension = standIn("ctl-1", {
+			stop: { success: true, data: { settled: true } },
+			steer: { success: true },
+		});
+		const server = await startFlypiServer({ registry: h.registry });
+		const client = await connect(server.url, server.token);
+		try {
+			client.send({ type: "subagentStop", conversationId: "ctl-1", agentId: "agent-9", requestId: "k1" });
+			expect(await client.for("k1")).toEqual({ type: "result", requestId: "k1", subagentControl: { ok: true, agentId: "agent-9", settled: true } });
+
+			// A steer answers `{"success":true}` with no `data` at all, and it is a success (`decision 10`); the
+			// message reaches the extension verbatim.
+			client.send({ type: "subagentSteer", conversationId: "ctl-1", agentId: "agent-9", message: "  use the fixture  ", requestId: "k2" });
+			expect(await client.for("k2")).toEqual({ type: "result", requestId: "k2", subagentControl: { ok: true, agentId: "agent-9", settled: false } });
+
+			expect(extension.seen.map((s) => s.channel)).toEqual(["subagents:rpc:stop", "subagents:rpc:steer"]);
+			expect(extension.seen[1]!.request.message).toBe("  use the fixture  ");
+			// The id on the bus is flypi's own, not the frame's: the page's requestId identifies the *result*
+			// frame, and correlating a bus reply on it would collide the moment two pages control one agent.
+			expect(extension.seen[0]!.request.requestId).not.toBe("k1");
+			expect(extension.seen[1]!.request.requestId).not.toBe(extension.seen[0]!.request.requestId);
+			// `settleTimeoutMs` is left to the extension's default, which is what the wait is sized against.
+			expect(extension.seen[0]!.request.settleTimeoutMs).toBeUndefined();
+			expect(extension.seen.map((s) => s.conversationId)).toEqual(["ctl-1", "ctl-1"]);
+
+			// And the host's refusal comes back as the mapped code with the host's own sentence, on the wire the
+			// page reads — the same pair `src/agent/fleet.ts`'s page text renders.
+			extension.restore();
+			const refused = standIn("ctl-1", { stop: { success: false, error: "Agent is owned by another agent or workflow" } });
+			client.send({ type: "subagentStop", conversationId: "ctl-1", agentId: "agent-9", requestId: "k3" });
+			expect(await client.for("k3")).toEqual({
+				type: "result",
+				requestId: "k3",
+				subagentControl: { ok: false, agentId: "agent-9", code: "owned", message: "Agent is owned by another agent or workflow" },
+			});
+			refused.restore();
+		} finally {
+			extension.restore();
+			await client.close();
+			await server.close();
+			h.cleanup();
+		}
+	});
+});

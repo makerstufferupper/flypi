@@ -43,7 +43,10 @@ describe("the resource table cannot drift from the protocol", () => {
 
 	it("covers the snapshot half of ResultFrame — the rest names an action or a conversation", () => {
 		// This hand list is the "not resources" list from the plan: one honest list, not a fourth synced copy.
-		const notResources = ["type", "requestId", "conversationId", "sessionPath", "sessions", "debug", "revealed", "interrupted"];
+		// `subagentControl` joins it because it answers a *command that mutates* (T46.6.3): like `revealed`, it is
+		// the outcome of one action, not a snapshot any resource owns — the pair has no read, so it has no row in
+		// `RESOURCES` and is dispatched off its own `writes` list instead (`src/server/resources-server.ts`).
+		const notResources = ["type", "requestId", "conversationId", "sessionPath", "sessions", "debug", "revealed", "interrupted", "subagentControl"];
 		const snapshots = Object.keys(ResultFrame.properties).filter((f) => !notResources.includes(f));
 		expect(new Set(snapshots)).toEqual(new Set(Object.values(RESOURCES).map((r) => r.field)));
 		// Set equality alone would pass for two resources sharing one field, so the table's fields are distinct.
