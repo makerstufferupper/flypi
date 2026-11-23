@@ -15,6 +15,7 @@ import {
 	fleetGroups,
 	fleetNodeKey,
 	fleetRowText,
+	controlLine,
 	openable,
 	transcriptLine,
 	workflowLine,
@@ -326,6 +327,83 @@ describe("transcriptLine", () => {
 	it("says nothing when there are entries to show, and says so when there are none", () => {
 		expect(transcriptLine(read({ entries: said("listed the files") }))).toBe("");
 		expect(transcriptLine(read())).toBe("this transcript holds nothing.");
+	});
+});
+
+/**
+ * What one row's control says, in the order the operator needs it (T46.6.3).
+ *
+ * The five refusals are five sentences because they are five different facts about the host, and the pair the
+ * operator cannot tell apart is the dangerous one: `no-answer` must never read as "it stopped" or as "it failed",
+ * because a stop whose reply never arrived may have stopped the agent anyway. `owned` says the same thing the
+ * row's own `NO_CONTROL` sentence says — a parent or a workflow owns it — so a row that offered a control and
+ * then refused with a different story cannot exist.
+ */
+describe("controlLine", () => {
+	const stopped = (settled: boolean) => controlLine({ phase: "done", verb: "stop", outcome: { ok: true, agentId: "a", settled } });
+	const refused = (code: string, message = "") =>
+		controlLine({ phase: "done", verb: "stop", outcome: { ok: false, agentId: "a", code: code as never, message } });
+
+	it("says what it is doing while it is doing it, per verb", () => {
+		expect(controlLine({ phase: "pending", verb: "stop" })).toBe("stopping this agent…");
+		expect(controlLine({ phase: "pending", verb: "steer" })).toBe("sending to this agent…");
+	});
+
+	// `settled` is not a success flag: the stop was requested either way, and the bound passing first is its own
+	// state — the agent is still unwinding, which is what the row's `settling` looks like from here.
+	it("says a stop settled, and says one that has not as still unwinding", () => {
+		expect(stopped(true)).toBe("stopped — only this agent; anything it spawned is still running.");
+		expect(stopped(false)).toBe("stop requested — this agent is still unwinding; anything it spawned is still running.");
+		expect(stopped(true)).not.toBe(stopped(false));
+	});
+
+	// A steer's success always carries `settled: false` (there is nothing to settle), so a message written off
+	// `settled` alone would tell the operator their message is still unwinding.
+	it("says a steer arrived, whatever its settle flag says", () => {
+		expect(controlLine({ phase: "done", verb: "steer", outcome: { ok: true, agentId: "a", settled: false } })).toBe(
+			"sent — this agent has your message.",
+		);
+	});
+
+	// Five codes, five outcomes, and no two sentences interchangeable.
+	it("says each refusal in its own words", () => {
+		expect(refused("owned", "Agent is owned by another agent or workflow")).toBe(
+			"the host will not touch it — a parent agent or a workflow owns this agent.",
+		);
+		expect(refused("not-found", "Agent not found")).toBe("that agent is gone from this conversation.");
+		expect(refused("not-running", "Agent is not running")).toBe("that agent already finished.");
+		expect(refused("bad-request", "Steer message must be a non-empty string")).toBe(
+			"the host refused the request: Steer message must be a non-empty string",
+		);
+		expect(refused("no-answer")).toBe("the host answered nothing — the outcome is unknown, and this agent may have stopped anyway.");
+		const lines = ["owned", "not-found", "not-running", "bad-request", "no-answer"].map((code) => refused(code, "x"));
+		expect(new Set(lines).size).toBe(5);
+	});
+
+	// The `owned` refusal and the sentence on a row that offers no control are the same claim; if they drift, the
+	// panel says one thing about a row and the host says another.
+	it("tells an owned refusal the way the row's own sentence does", () => {
+		const refusal = refused("owned");
+		expect(refusal).toContain("workflow");
+		expect(refusal).toContain("parent");
+		expect(fleetRowText(row({ parentAgentId: "p" })).noControlReason).toContain("workflow");
+	});
+
+	// `bad-request` is the one refusal that quotes the host, and it is the only place its words appear; a mapped
+	// refusal the page has no sentence for lands here, so the operator reads the reason rather than a guess.
+	it("passes the host's own reason through on a bad request", () => {
+		expect(refused("bad-request", "settleTimeoutMs must be a number of milliseconds")).toContain(
+			"settleTimeoutMs must be a number of milliseconds",
+		);
+		// And an unmapped sentence is still shown, not swallowed.
+		expect(refused("bad-request", "Agent not found or still running")).toContain("Agent not found or still running");
+	});
+
+	// The one sentence `no-answer` must never produce: a claim about the agent.
+	it("never claims an outcome for a control that answered nothing", () => {
+		const line = refused("no-answer");
+		for (const claim of ["stopped.", "it failed", "could not stop", "did not stop"]) expect(line.toLowerCase()).not.toContain(claim);
+		expect(line).toContain("unknown");
 	});
 });
 

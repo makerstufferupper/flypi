@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { FlypiAppState } from "./lib/app-state.svelte.ts";
 	import { FollowNewest } from "./lib/follow.ts";
-	import { fleetGroups, fleetNodeKey, fleetRowText, openable, transcriptLine, workflowLine, type FleetNode } from "./lib/fleet-view.ts";
+	import { controlBusy, controlLine, fleetGroups, fleetNodeKey, fleetRowText, openable, steerSendable, transcriptLine, workflowLine, type FleetNode } from "./lib/fleet-view.ts";
 	import { formatCache, type RenderedMessage, type Transcript, type ToolCard } from "../src/shared/transcript.ts";
 	import { nextPhase, type GoalAction, type GoalPhase } from "../src/shared/goal-phase.ts";
 	import type { TaskItem, TaskStatus } from "../src/agent/goals.ts";
@@ -196,6 +196,12 @@
 	 * groups and every string on a row are `ui/lib/fleet-view.ts`'s, so this component only iterates.
 	 */
 	const fleet = $derived(fleetGroups(app.fleet));
+	/**
+	 * What the operator has typed into a row's steer box, keyed by agent id (T46.6.3). It lives here and not in
+	 * `FlypiAppState` because nothing about it is a fact the page has to remember: it is a box that has not
+	 * been sent, and `steerSendable` is what reads it.
+	 */
+	const drafts = $state<Record<string, string>>({});
 	// `""` for "no snapshot yet", which is the fourth state and renders no section at all (decision 8).
 	const availability = $derived(app.fleet?.availability ?? "");
 
@@ -209,6 +215,9 @@
 {#snippet fleetRow(row: FleetRow, children: FleetNode[])}
 	{@const text = fleetRowText(row)}
 	{@const read = app.fleetTranscript(row.id)}
+	{@const control = app.fleetControl(row.id)}
+	{@const busy = controlBusy(control)}
+	{@const draft = drafts[row.id] ?? ""}
 	<li data-agent={row.id} data-kind={row.type} data-status={row.status}>
 		<span class="fleet-title">{text.title}</span>
 		<!-- The gap between the two spans is text, not styling: as `content:` in `ui/app.css` it went unseen by a
@@ -228,6 +237,45 @@
 				aria-label={`Open transcript for ${text.title}`}
 				onclick={() => app.toggleFleetTranscript(row.id)}
 			>transcript</button>
+		{/if}
+		{#if openable(row)}
+			<!-- The two controls (`ui/lib/fleet-view.ts` decides which rows have them). They are buttons and a
+			     text field, not a click on the row: each does one thing to one named agent, and the row itself
+			     stays a list item that does nothing. `stop`'s caption is the caveat, in the button's own name —
+			     upstream does **not** cascade, so an agent's own children keep running (plan decision 7), and a
+			     stop is an awaiting call: the row's status will not move until a fleet frame moves it. -->
+			<div class="fleet-controls" data-role="fleet-controls" data-agent={row.id}>
+				<button
+					type="button"
+					class="fleet-stop"
+					data-role="fleet-stop"
+					disabled={busy}
+					onclick={() => app.stopFleetAgent(row.id)}
+				>stop <span class="fleet-caveat">· stops this agent only</span></button>
+				<input
+					class="fleet-steer"
+					data-role="fleet-steer-input"
+					type="text"
+					maxlength="8000"
+					placeholder="steer this agent"
+					aria-label={`Steer ${text.title}`}
+					disabled={busy}
+					value={draft}
+					oninput={(event) => (drafts[row.id] = event.currentTarget.value)}
+				/>
+				<button
+					type="button"
+					class="fleet-send"
+					data-role="fleet-send"
+					disabled={!steerSendable(draft, busy)}
+					onclick={() => app.steerFleetAgent(row.id, draft)}
+				>send</button>
+			</div>
+		{/if}
+		{#if control}
+			<!-- What the control is doing, then what the host said. Never what the agent's status is: that is the
+			     fleet frame's own field, shown above, and this line does not speak for it. -->
+			<p class="fleet-outcome" data-role="fleet-outcome" data-agent={row.id}>{controlLine(control)}</p>
 		{/if}
 		{#if text.noControlReason}
 			<p class="fleet-nocontrol">{text.noControlReason}</p>

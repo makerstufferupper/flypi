@@ -216,6 +216,19 @@ details.thinking summary { cursor: pointer; color: var(--muted); font-size: 12px
 /* The one control a fleet row has (T46.6.2): it opens a read, so it is a text button on the row's own line —
    the same 11.5px as the reason lines, so a row with a button and a row with a sentence weigh the same. */
 .fleet-open { font-size: 11.5px; padding: 0.05rem 0.4rem; margin-left: 0.35rem; }
+/* The two controls a top-level row has (T46.6.3): a stop, and one line of steer. They get a line of their own
+   inside the row, and they wrap: `.fleet li` is already told to wrap rather than scroll, which is what keeps the
+   390px sheet free of a sideways scroll once a row has three controls on it. */
+.fleet-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; margin-top: 0.15rem; }
+.fleet-stop, .fleet-send { font-size: 11.5px; padding: 0.05rem 0.4rem; }
+/* The stop's caveat is part of the button, in the button's own voice — but quieter, because the verb is what is
+   being pressed and the caveat is what it does not do. */
+.fleet-caveat { color: var(--muted); }
+/* The steer box is the one that gives up width (`min-width: 0`): a text field that refuses to shrink is how a
+   control line pushes a phone sheet sideways. `maxlength` on the input is what bounds it, not the row's width. */
+.fleet-steer { flex: 1 1 7rem; min-width: 0; font-size: 11.5px; padding: 0.1rem 0.3rem; }
+/* What the last control is doing, then what the host said — the same 11.5px muted line as the row's reasons. */
+.fleet-outcome { margin: 0.1rem 0 0; color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
 /* The drilldown: one agent's transcript, inline under its row, so it scrolls in the box the rows already
    scroll in (`.fleet`'s own ceiling) rather than in a second pane the panel does not have. The rows'
    `overflow-wrap: anywhere` is inherited down to every block here, which is what keeps a long line of output
@@ -482,8 +495,9 @@ details.thinking summary { cursor: pointer; color: var(--muted); font-size: 12px
 	.tasks { max-height: min(16dvh, 6rem); }
 	/* The fleet gets the phone's tighter ceiling too — same scroller, same reason (#105). */
 	.fleet { max-height: min(16dvh, 6rem); }
-	/* The transcript button is the fleet's only tap target, and the phone's floor is 40px (`render.mjs`). */
-	.fleet-open { min-width: 2.75rem; min-height: 2.75rem; }
+	/* The fleet's three tap targets — open, stop, send — at the phone's floor, and the steer box at the same
+	   height so one line of controls reads as one line of controls. */
+	.fleet-open, .fleet-stop, .fleet-send, .fleet-steer { min-width: 2.75rem; min-height: 2.75rem; }
 
 	/* ---- Tap targets ---------------------------------------------------------------------------- */
 	/* 44px for the icon buttons (the iOS minimum) and 40px for everything that is a row of text; the

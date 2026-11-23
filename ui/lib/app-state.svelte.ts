@@ -15,7 +15,7 @@ import type { FlypiAttachment } from "../../src/shared/attachments.ts";
 import { emptyTranscript, applyEvent, type Transcript } from "../../src/shared/transcript.ts";
 import { applyPerfEvent, emptyPerf, hasMeasurement, type Perf } from "../../src/shared/metrics.ts";
 import { loadLastAnswer, forgetLastAnswer, modelName, saveLastAnswer } from "./last-answer.ts";
-import type { FleetTranscriptRead } from "./fleet-view.ts";
+import type { FleetControl, FleetControlVerb, FleetTranscriptRead } from "./fleet-view.ts";
 import type { ClientCommand, ConfigFileEdit, ConfigSnapshot, DebugInfo, DefaultsEdit, EndpointEdit, ExtensionUiFrame, McpEdit, McpStatusSnapshot, MemoryEdit, MemorySnapshot, PackagesSnapshot, PiVersions as PiVersionsSnapshot, SchedulerSnapshot, SecretEdit, SecretsSnapshot, ServerFrame, SessionSummary, SubagentAgentsSnapshot, SubagentsSnapshot } from "../../src/server/protocol.ts";
 import type { ResourceName } from "../../src/shared/resources.ts";
 import type { View } from "./route.ts";
@@ -45,6 +45,15 @@ interface Chat {
 	 * row that was never opened has no entry at all, which is what keeps a fetch off the collapsed ones.
 	 */
 	fleetTranscripts?: Record<string, FleetTranscriptRead>;
+	/**
+	 * What each row's control last did, keyed by agent id (T46.6.3): pending, then the host's answer.
+	 *
+	 * This is the **only** place a control's effect is recorded, and it records the control, never the agent:
+	 * a row's `status` comes from fleet frames and nothing here rewrites it. A real stop takes 628 ms to
+	 * unwind and up to the 5 s settle bound (`.scratch/live/t46-6-spike.md`), so a row repainted as stopped at
+	 * the click would be lying for the whole of that window — and `settled: false` would leave it lying.
+	 */
+	fleetControls?: Record<string, FleetControl>;
 	/** Set when the daemon says a turn in this session was cut short by a restart. */
 	interruptedAt?: string;
 	extensionNotes: { message: string; level: string }[];
@@ -97,6 +106,17 @@ const EMPTY_PERF = emptyPerf();
  * is a local file open, so in practice this wait is never what you are waiting for.
  */
 export const FLEET_READ_WAIT_MS = 10_000;
+
+/**
+ * How long the page waits for the answer to one control before it says the outcome is unknown (T46.6.3).
+ *
+ * **Above the server's own wait**, which is 20 s (`src/server/subagent-control.ts`) because a stop may spend
+ * the extension's whole 5 s settle bound inside one call. The frame with a real reason always beats this
+ * timer; what it is for is the case underneath it — a socket that answers nothing at all, which without it
+ * would leave a row saying "stopping…" for the rest of the session. The same shape as the read's wait above:
+ * the frame or the wait, whichever lands first, and no retry.
+ */
+export const FLEET_CONTROL_WAIT_MS = 25_000;
 
 export class FlypiAppState {
 	/** Every chat this page holds, in the order it opened them. Only the active one is rendered. */
@@ -214,6 +234,12 @@ export class FlypiAppState {
 	 * write. Writing it to the chat on screen would paint one agent's transcript under another's row.
 	 */
 	#transcriptReads = new Map<string, FleetTranscriptRead>();
+	/**
+	 * Which row each outstanding control belongs to, for the same reason as the read above: the answer names
+	 * the request and no conversation, and agent ids do not cross conversations (§Spike), so a stop's reply has
+	 * to find the row that pressed it rather than whichever chat happens to be on screen when it lands.
+	 */
+	#controls = new Map<string, { controls: Record<string, FleetControl>; agentId: string; verb: FleetControlVerb }>();
 	#pendingRequest = new Map<string, (result: { conversationId?: string; sessionPath?: string; sessions?: SessionSummary[]; debug?: DebugInfo; config?: ConfigSnapshot; scheduler?: SchedulerSnapshot }) => void>();
 	// Not a resource: installUpdate keeps its own request Set next to the other Maps (`#requests` is the resource lanes).
 	#updateRequests: Set<string> = new Set();
@@ -267,6 +293,14 @@ export class FlypiAppState {
 	fleetTranscript(agentId: string): FleetTranscriptRead | undefined {
 		const read = this.#activeChat()?.fleetTranscripts?.[agentId];
 		return read?.open ? read : undefined;
+	}
+
+	/**
+	 * One row's control, for the chat on screen: pending, or what the host answered, or nothing at all for a
+	 * row nobody pressed — which is what keeps a fleet of eleven rows from showing eleven outcome lines.
+	 */
+	fleetControl(agentId: string): FleetControl | undefined {
+		return this.#activeChat()?.fleetControls?.[agentId];
 	}
 
 	get interruptedAt(): string | undefined {
@@ -403,6 +437,9 @@ export class FlypiAppState {
 		// agent ids are not this conversation's (§Spike), and an open row would be waiting on a read of a
 		// conversation that no longer has the agent.
 		chat.fleetTranscripts = undefined;
+		// The controls describe agents of the conversation that was forgotten, and the new one may have a row
+		// of the same id: an answer to the old one must not land on the new one's row.
+		chat.fleetControls = undefined;
 		chat.interruptedAt = undefined;
 		chat.extensionNotes = [];
 		chat.extensionDialog = undefined;
@@ -693,6 +730,54 @@ export class FlypiAppState {
 			read.failure = "no-answer";
 		}, FLEET_READ_WAIT_MS);
 		this.send({ type: "subagentTranscript", conversationId: chat.conversationId, agentId, requestId });
+	}
+
+	/**
+	 * Stop one subagent (T46.6.3). A control, so it goes to **the conversation that chat is bound to** and not
+	 * to "the current chat": agent ids do not cross conversations (§Spike), so a stop emitted on the wrong one
+	 * comes back `Agent not found` for an agent that is running fine. The page cannot tell that apart from a
+	 * vanished agent; routing it right is the only defence, so the conversation id is read off the chat here
+	 * and nowhere else.
+	 *
+	 * Nothing about the row changes on the way out. `stop` is an awaiting call upstream — the reply waits for
+	 * the agent's tree to quiesce — so the row keeps its last frame's status and the control carries the wait.
+	 */
+	stopFleetAgent(agentId: string): void {
+		const chat = this.#activeChat();
+		if (!chat) return;
+		const requestId = nextId();
+		this.#beginControl(chat, agentId, "stop", requestId);
+		this.send({ type: "subagentStop", conversationId: chat.conversationId, agentId, requestId });
+	}
+
+	/**
+	 * Steer one subagent with one message, verbatim. An empty box is the panel's problem (its Send is disabled)
+	 * rather than a rule here: `$SA` is the one that decides what counts as empty, and its sentence
+	 * (`Steer message must be a non-empty string`) is shown as the host's own reason rather than second-guessed.
+	 */
+	steerFleetAgent(agentId: string, message: string): void {
+		const chat = this.#activeChat();
+		if (!chat) return;
+		const requestId = nextId();
+		this.#beginControl(chat, agentId, "steer", requestId);
+		this.send({ type: "subagentSteer", conversationId: chat.conversationId, agentId, message, requestId });
+	}
+
+	/** What every control has in common: put the row in flight, and be ready to answer it or give up on it. */
+	#beginControl(chat: Chat, agentId: string, verb: FleetControlVerb, requestId: string): void {
+		chat.fleetControls ??= {};
+		// Write through the record the chat holds, so the row the panel is bound to is the row that answers —
+		// and a chat rebound mid-control keeps its answer in the record nobody renders any more.
+		const controls = chat.fleetControls;
+		controls[agentId] = { phase: "pending", verb };
+		this.#controls.set(requestId, { controls, agentId, verb });
+		setTimeout(() => {
+			// The frame or the wait, whichever lands first. A server that answers at 20 s has an answer worth
+			// showing; this fires only when the socket gave nothing at all, and then the honest word is
+			// "unknown" — an unanswered stop may have stopped the agent anyway (`ui/lib/fleet-view.ts`).
+			if (!this.#controls.delete(requestId)) return;
+			controls[agentId] = { phase: "done", verb, outcome: { ok: false, agentId, code: "no-answer", message: "" } };
+		}, FLEET_CONTROL_WAIT_MS);
 	}
 
 	// ---- The page's views and the global settings surfaces -------------------------------------------------
@@ -1064,6 +1149,17 @@ export class FlypiAppState {
 						read.loading = false;
 						if (frame.subagentTranscript.ok) read.entries = frame.subagentTranscript.entries;
 						else read.failure = frame.subagentTranscript.reason;
+					}
+				}
+				if (frame.subagentControl) {
+					// The control's answer, routed by the request id that asked for it — the frame names no
+					// conversation, and the chat that pressed the button may be one you left. An answer that
+					// arrives after the page's own wait is **dropped**: that row has already told the operator
+					// the outcome is unknown, and its status is a fleet frame's to change, not this one's.
+					const asked = this.#controls.get(frame.requestId);
+					this.#controls.delete(frame.requestId);
+					if (asked) {
+						asked.controls[asked.agentId] = { phase: "done", verb: asked.verb, outcome: frame.subagentControl };
 					}
 				}
 				if (frame.scheduler) this.scheduler = frame.scheduler;

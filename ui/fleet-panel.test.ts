@@ -30,8 +30,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { tick } from "svelte";
 import App from "./App.svelte";
-import { FLEET_READ_WAIT_MS } from "./lib/app-state.svelte.ts";
-import type { ClientCommand, FleetRow, ServerFrame, SubagentTranscript, SubagentsSnapshot } from "../src/server/protocol.ts";
+import { FLEET_CONTROL_WAIT_MS, FLEET_READ_WAIT_MS } from "./lib/app-state.svelte.ts";
+import type { ClientCommand, FleetRow, ServerFrame, SubagentControl, SubagentTranscript, SubagentsSnapshot } from "../src/server/protocol.ts";
 import type { RenderedMessage } from "../src/shared/transcript.ts";
 import type { Transport } from "./lib/client.ts";
 
@@ -173,6 +173,32 @@ const transcriptReads = (transport: FakeTransport) =>
 /** Answer a row's read the way the resource dispatcher does: the request id, and no conversation. */
 async function answer(transport: FakeTransport, requestId: string, transcript: SubagentTranscript): Promise<void> {
 	transport.emit({ type: "result", requestId, subagentTranscript: transcript });
+	await tick();
+}
+/** One row's control line: the buttons, the box, and what the last control answered. A row the host cannot
+ *  reach has no control block at all, so this is undefined for it rather than empty. */
+const controls = (id: string) => document.querySelector(`[data-role='fleet-controls'][data-agent='${id}']`);
+const rowButton = (id: string, role: string) =>
+	[...(controls(id)?.children ?? [])].find((node) => (node as HTMLElement).dataset.role === role) as HTMLButtonElement | undefined;
+const stopButton = (id: string) => rowButton(id, "fleet-stop");
+const sendButton = (id: string) => rowButton(id, "fleet-send");
+const steerInput = (id: string) =>
+	[...(controls(id)?.children ?? [])].find((node) => (node as HTMLElement).dataset.role === "fleet-steer-input") as HTMLInputElement | undefined;
+/** The line a pressed control writes, or `""` for a row nobody pressed. */
+const outcome = (id: string) => document.querySelector(`[data-role='fleet-outcome'][data-agent='${id}']`)?.textContent ?? "";
+/** Controls the page has put on the wire, in order. */
+const sentCommands = <T extends ClientCommand["type"]>(transport: FakeTransport, type: T) =>
+	transport.sent.filter((command): command is Extract<ClientCommand, { type: T }> => command.type === type);
+
+/** Type into a row's steer box, the way a person does. */
+async function type(transport: FakeTransport, id: string, value: string): Promise<void> {
+	fireEvent.input(steerInput(id)!, { target: { value } });
+	await tick();
+}
+
+/** Answer a control the way the dispatcher does: the request id, and no conversation. */
+async function answerControl(transport: FakeTransport, requestId: string, control: SubagentControl): Promise<void> {
+	transport.emit({ type: "result", requestId, subagentControl: control });
 	await tick();
 }
 const said = (text: string): RenderedMessage[] => [{ role: "assistant", blocks: [{ kind: "text", text }] }];
@@ -383,21 +409,45 @@ describe("the fleet section", () => {
 		expect(topLevel()).toEqual(["p"]);
 	}, 3000);
 
-	// The T46.6.2 boundary. A top-level row gets exactly one control, and it opens a read-only transcript;
-	// every row a parent or a workflow owns still has nothing to press, because there is nothing to open.
-	it("offers no control but the transcript, and none at all on an owned row", async () => {
+	// The T46.6.2 boundary, moved on by T46.6.3: a top-level row now has three controls — open its transcript,
+	// stop it, steer it — and every row a parent or a workflow owns still has **nothing to press**, because the
+	// host answers those with `Agent is owned by another agent or workflow` and they persist no transcript.
+	// `ui/lib/fleet-view.ts`'s `openable` decides which rows get what; the panel only iterates.
+	it("offers the controls on the rows the host can reach, and none at all on an owned row", async () => {
 		await mountFleet(available(tree));
 		const fleet = section()!;
-		// The only buttons in the section are the openable rows' — `p` is the only top-level agent in the tree.
-		expect([...fleet.querySelectorAll("button")].map((button) => button.getAttribute("aria-label"))).toEqual([
-			"Open transcript for general-purpose · plans the work",
+		// The only row with controls is `p`, the one top-level agent in the tree.
+		expect([...fleet.querySelectorAll("button")].map((button) => button.getAttribute("data-role"))).toEqual([
+			"fleet-open",
+			"fleet-stop",
+			"fleet-send",
 		]);
+		expect(controls("p")).toBeTruthy();
 		for (const owned of ["c", "g", "m1", "m2"]) {
 			expect(openButton(owned), owned).toBeUndefined();
-			expect(document.querySelector(`[data-agent='${owned}']`)!.querySelector("button, [role='button'], [tabindex], [onclick], a[href]"), owned).toBeNull();
+			expect(controls(owned), owned).toBeNull();
+			expect(document.querySelector(`[data-agent='${owned}']`)!.querySelector("button, [role='button'], [tabindex], [onclick], a[href], input"), owned).toBeNull();
+			expect(li(owned)!.outerHTML, owned).not.toMatch(/tabindex|onclick|role="button"/i);
 		}
-		expect(li("c")!.outerHTML).not.toMatch(/tabindex|onclick|role="button"/i);
-		expect(fleet.outerHTML).not.toMatch(/tabindex|onclick|role="button"/i);
+		// The two sentences an owned row says instead, still there.
+		expect(parts("c").noControl).toBe(NO_CONTROL);
+		expect(parts("c").noTranscript).toBe(NO_TRANSCRIPT);
+	});
+
+	// No control rendered for an owned row means no request either — the panel must not round-trip a refusal
+	// the page already knows the answer to.
+	it("sends no control for an owned row, however it is pressed", async () => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(document.querySelector("[data-workflow='wf'] summary")!);
+		await tick();
+		for (const id of ["c", "g", "m1", "m2"]) {
+			fireEvent.click(li(id)!);
+			fireEvent.click(document.querySelector(`[data-agent='${id}'] .fleet-nocontrol`)!);
+		}
+		await tick();
+		expect(sentCommands(transport, "subagentStop")).toHaveLength(0);
+		expect(sentCommands(transport, "subagentSteer")).toHaveLength(0);
+		expect(outcome("c")).toBe("");
 	});
 });
 
@@ -679,5 +729,206 @@ describe("the fleet in the mobile sheet", () => {
 		expect(document.documentElement.dataset.sheet).toBe("open");
 		await push(transport, available(tree));
 		expect(document.querySelector("[data-role='fleet']")).toBeTruthy();
+	});
+});
+
+/**
+ * Stopping and steering a subagent from its row (T46.6.3).
+ *
+ * Three things the page owes the operator, and only a mounted page can show them:
+ *
+ * - **The controls are on the rows the host can reach** — `openable`, the same predicate as the transcript
+ *   button — and an owned row gets neither button nor input, so no request of any kind leaves for it.
+ * - **No optimistic status.** A row's `data-status` and its meta line come from fleet frames and a control
+ *   never writes them: a real stop takes 628 ms to unwind and up to the 5 s settle bound
+ *   (`.scratch/live/t46-6-spike.md`), so a row repainted as stopped at the click would lie for the whole of
+ *   that window. The control says *stopping*, then it says what came back, and the row changes when a frame
+ *   says it changed.
+ * - **The five refusals are five sentences** (`ui/lib/fleet-view.ts`), and the one an operator must never be
+ *   told confidently is `no-answer`: an extension that is not installed answers with silence, and a stop that
+ *   was never answered may have stopped the agent anyway.
+ *
+ * "stops this agent only" is decision 7 and it is on the button, not in a tooltip: upstream `abort()` mutates
+ * one record while `waitForSettled` merely waits for that agent's tree, so a parent's children keep running.
+ */
+describe("stopping and steering a subagent", () => {
+	it("says what a stop does, on the button, in the wrong-proof order", async () => {
+		await mountFleet(available(tree));
+		const stop = stopButton("p")!;
+		expect(stop.textContent).toContain("stop");
+		expect(stop.textContent).toContain("stops this agent only");
+		// The caveat is the button's own name, so a screen reader cannot get the verb without it.
+		expect(stop.textContent).toMatch(/stop.*stops this agent only/s);
+	});
+
+	it("asks one row's own conversation to stop it, once per press", async () => {
+		const transport = await mountFleet(available({
+			p: row({ id: "p", description: "plans the work" }),
+			q: row({ id: "q", type: "coder" }),
+		}));
+		fireEvent.click(stopButton("q")!);
+		await tick();
+		const stops = sentCommands(transport, "subagentStop");
+		expect(stops).toHaveLength(1);
+		expect(stops[0]!.agentId).toBe("q");
+		expect(stops[0]!.conversationId).toBe("c1");
+		expect(stops[0]!.requestId).toBeTruthy();
+	});
+
+	// The whole point of the pending state: nothing about the row may change before the host answers.
+	it("waits for the host before it says anything about the row", async () => {
+		const transport = await mountFleet(available(tree));
+		expect(attr("p", "data-status")).toBe("running");
+		fireEvent.click(stopButton("p")!);
+		await tick();
+
+		const requestId = sentCommands(transport, "subagentStop").at(-1)!.requestId!;
+		expect(outcome("p")).toContain("stopping this agent");
+		expect(attr("p", "data-status")).toBe("running");
+		expect(parts("p").meta).toContain("running");
+		// Both controls are held while the host works, so one press cannot become two and a steer cannot race
+		// the stop it is standing on.
+		expect(stopButton("p")!.disabled).toBe(true);
+		expect(sendButton("p")!.disabled).toBe(true);
+		expect(steerInput("p")!.disabled).toBe(true);
+
+		await answerControl(transport, requestId, { ok: true, agentId: "p", settled: true });
+		expect(outcome("p")).toContain("stopped — only this agent");
+		// And still the row says what the last fleet frame said, because nothing has told it otherwise.
+		expect(attr("p", "data-status")).toBe("running");
+		expect(stopButton("p")!.disabled).toBe(false);
+
+		// The row changes when a frame says it changed — not before.
+		await push(transport, available({ p: row({ id: "p", description: "plans the work", status: "stopped" }) }));
+		expect(attr("p", "data-status")).toBe("stopped");
+	});
+
+	// `settled: false` is a success with a caveat, not a failure: the stop was requested and the agent has not
+	// finished unwinding. Saying "stopped" here would be the same lie in the other direction.
+	it("says a stop that has not settled is still unwinding", async () => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(stopButton("p")!);
+		await tick();
+		await answerControl(transport, sentCommands(transport, "subagentStop").at(-1)!.requestId!, { ok: true, agentId: "p", settled: false });
+		expect(outcome("p")).toContain("still unwinding");
+		expect(outcome("p")).not.toContain("stopped —");
+	});
+
+	it("steers with the message as it was typed, and refuses to send nothing", async () => {
+		const transport = await mountFleet(available(tree));
+		const send = sendButton("p")!;
+		expect(send.disabled).toBe(true); // empty box, no request to make
+		await type(transport, "p", "  ");
+		expect(sendButton("p")!.disabled).toBe(true); // whitespace is not a message either
+
+		await type(transport, "p", " the CI failure is on the fixture ");
+		expect(sendButton("p")!.disabled).toBe(false);
+		fireEvent.click(sendButton("p")!);
+		await tick();
+
+		const steers = sentCommands(transport, "subagentSteer");
+		expect(steers).toHaveLength(1);
+		expect(steers[0]!.message).toBe(" the CI failure is on the fixture "); // verbatim; the host says what is empty
+		expect(steers[0]!.agentId).toBe("p");
+		expect(steers[0]!.conversationId).toBe("c1");
+		expect(outcome("p")).toContain("sending to this agent");
+
+		// A steer's success carries no `data` upstream, so it arrives as `settled: false`. That is a message
+		// delivered, not a stop still unwinding.
+		await answerControl(transport, steers[0]!.requestId!, { ok: true, agentId: "p", settled: false });
+		expect(outcome("p")).toContain("sent — this agent has your message");
+		expect(outcome("p")).not.toContain("unwinding");
+	});
+
+	// Five refusals, five outcomes. Each row asserts its own words and the nearest neighbour's absence, so a
+	// map that collapsed two codes cannot pass.
+	it.each([
+		["owned", "a parent agent or a workflow owns this agent", "gone from this conversation"],
+		["not-found", "that agent is gone from this conversation", "already finished"],
+		["not-running", "that agent already finished", "gone from this conversation"],
+		["bad-request", "Steer message must be a non-empty string", "the host answered nothing"],
+		["no-answer", "the outcome is unknown", "stopped — only this agent"],
+	] as const)("says %s in its own words", async (code, own, notAnother) => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(stopButton("p")!);
+		await tick();
+		const message = code === "bad-request" ? "Steer message must be a non-empty string" : "";
+		await answerControl(transport, sentCommands(transport, "subagentStop").at(-1)!.requestId!, {
+			ok: false,
+			agentId: "p",
+			code,
+			message,
+		});
+		const line = outcome("p");
+		expect(line).toContain(own);
+		expect(line).not.toContain(notAnother);
+		expect(stopButton("p")!.disabled).toBe(false); // a refusal ends the wait; the operator decides what is next
+	});
+
+	// L9: an extension that is not installed answers nothing at all, and the page must say *unknown* in bounded
+	// time — never "stopped", never "failed", and never forever.
+	it("gives up waiting in bounded time and says the outcome is unknown", async () => {
+		vi.useFakeTimers();
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(stopButton("p")!);
+		await tick();
+		expect(outcome("p")).toContain("stopping this agent");
+
+		vi.advanceTimersByTime(FLEET_CONTROL_WAIT_MS);
+		await tick();
+		expect(outcome("p")).toContain("the host answered nothing");
+		expect(outcome("p")).toContain("may have stopped anyway");
+		expect(outcome("p")).not.toMatch(/stopped —|it failed|could not stop/);
+		expect(sentCommands(transport, "subagentStop")).toHaveLength(1); // and it asks nothing further
+	});
+
+	// A control is markup inside a row of a keyed list, next to an open `<details>`. Adding it must not rebuild
+	// the rows (T46.5 live closed that as L11), and a frame landing mid-control must not close a group or drop
+	// the row's own outcome line.
+	it("keeps the keyed list, an open group and its own outcome line through a frame", async () => {
+		const transport = await mountFleet(available(tree));
+		const details = document.querySelector<HTMLDetailsElement>("[data-workflow='wf'] details")!;
+		fireEvent.click(document.querySelector("[data-workflow='wf'] summary")!);
+		await tick();
+		fireEvent.click(openButton("p")!); // and an open transcript on the same row
+		await tick();
+		const regionNode = region("p")!;
+		fireEvent.click(stopButton("p")!);
+		await tick();
+
+		await push(transport, available({ early: row({ id: "early", startedAt: 1 }), ...tree }));
+
+		expect(topLevel()).toEqual(["early", "p", "wf:wf"]);
+		expect(document.querySelector("[data-workflow='wf'] details")).toBe(details);
+		expect(details.open).toBe(true);
+		expect(region("p")).toBe(regionNode);
+		expect(outcome("p")).toContain("stopping this agent");
+	});
+
+	// 390 px has no horizontal scroll and no second pane, so the controls live inside the row they belong to —
+	// the element `ui/app.css` wraps rather than scrolls (`.fleet li { overflow-wrap: anywhere }`).
+	it("puts the controls inside the row they belong to", async () => {
+		await mountFleet(available(tree));
+		const box = controls("p")!;
+		expect(li("p")!.contains(box)).toBe(true);
+		expect(section()!.contains(box)).toBe(true);
+		expect(box.closest("[data-agent]")?.getAttribute("data-agent")).toBe("p");
+		// The steer box is the flexible one: it gives up width before the row pushes the sheet sideways.
+		expect(steerInput("p")!.className).toContain("fleet-steer");
+	});
+
+	// The controls act on the agent; the transcript region is the read. One must not leak into the other: the
+	// read-only region stays an area with nothing to type in it.
+	it("keeps the transcript region read-only with a control outstanding", async () => {
+		const transport = await mountFleet(available(tree));
+		fireEvent.click(openButton("p")!);
+		await tick();
+		fireEvent.click(stopButton("p")!);
+		await tick();
+		await answerControl(transport, sentCommands(transport, "subagentStop").at(-1)!.requestId!, { ok: true, agentId: "p", settled: true });
+		const open = region("p")!;
+		expect(open.textContent).toContain("reading this agent's transcript");
+		expect(open.querySelectorAll("input, textarea, button, [contenteditable], form").length).toBe(0);
+		expect(outcome("p")).toContain("stopped — only this agent");
 	});
 });

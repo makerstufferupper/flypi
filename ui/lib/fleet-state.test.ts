@@ -11,8 +11,8 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { FLEET_READ_WAIT_MS, FlypiAppState } from "./app-state.svelte.ts";
-import type { ClientCommand, FleetRow, ServerFrame, SubagentsSnapshot, SubagentTranscript } from "../../src/server/protocol.ts";
+import { FLEET_CONTROL_WAIT_MS, FLEET_READ_WAIT_MS, FlypiAppState } from "./app-state.svelte.ts";
+import type { ClientCommand, FleetRow, ServerFrame, SubagentControl, SubagentsSnapshot, SubagentTranscript } from "../../src/server/protocol.ts";
 import type { RenderedMessage } from "../../src/shared/transcript.ts";
 import type { Transport } from "./client.ts";
 
@@ -528,5 +528,191 @@ describe("a subagent transcript is read once, on its own conversation", () => {
 		expect(() => app.toggleFleetTranscript("a1")).not.toThrow();
 		expect(transcriptReads(transport)).toHaveLength(0);
 		expect(app.fleetTranscript("a1")).toBeUndefined();
+	});
+});
+
+/**
+ * What the state behind a control does (T46.6.3), with no page in the way.
+ *
+ * The panel half (`ui/fleet-panel.test.ts`) is about what the operator reads. This half is about which `Chat`
+ * the answer is written to and what a control is allowed to touch on the way there:
+ *
+ * - **the address** is the chat's own conversation, because agent ids do not cross conversations (§Spike) and
+ *   the answer names none, so the request id is the only thing tying a reply to the row that pressed it;
+ * - **the wait is the page's own**, above the server's 20 s, and an answer that arrives after it is dropped —
+ *   the row has already said the outcome is unknown;
+ * - **a control never writes a row's status.** The rows come from fleet frames, and a page that repainted a
+ *   row as stopped at the click would be asserting something no one had confirmed for the 628 ms to 5 s a real
+ *   stop takes.
+ */
+describe("a control belongs to the row that pressed it", () => {
+	afterEach(() => vi.useRealTimers());
+
+	/** The page on one conversation, with a fleet of two openable rows pushed onto it. */
+	function openOne(): { app: FlypiAppState; transport: FakeTransport } {
+		const transport = new FakeTransport();
+		const app = new FlypiAppState(transport);
+		app.watch();
+		transport.emit({ type: "connected" });
+		transport.emit({ type: "result", requestId: "r1", conversationId: "c1", sessionPath: "/tmp/a.jsonl" });
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: { a1: agent(), b2: agent({ id: "b2" }) } });
+		return { app, transport };
+	}
+
+	const answer = (transport: FakeTransport, requestId: string, control: SubagentControl): void => {
+		transport.emit({ type: "result", requestId, subagentControl: control });
+	};
+
+	it("asks the chat's own conversation, by conversation id and agent id", () => {
+		const { app, transport } = openOne();
+		app.stopFleetAgent("b2");
+		app.steerFleetAgent("a1", "the failure is in the fixture");
+
+		const stops = sentOf(transport, "subagentStop");
+		const steers = sentOf(transport, "subagentSteer");
+		expect(stops).toHaveLength(1);
+		expect(steers).toHaveLength(1);
+		expect(stops[0]!.agentId).toBe("b2");
+		expect(steers[0]!.agentId).toBe("a1");
+		expect(steers[0]!.message).toBe("the failure is in the fixture");
+		for (const command of [...stops, ...steers]) {
+			// The chat's row id (`chat-N`) is not a conversation; a control that carried it would be answered
+			// by no conversation at all, and read as an agent that vanished.
+			expect(command.conversationId).toBe("c1");
+			expect(command.conversationId).not.toBe(app.activeChatId);
+			expect(command.requestId).toBeTruthy();
+		}
+		expect(stops[0]!.requestId).not.toBe(steers[0]!.requestId);
+	});
+
+	// A stop and a steer on one row, answered out of order: each answer belongs to the control that asked, or
+	// a steer's success would paint itself over a stop's outcome.
+	it("answers each control of one row from the request that asked", () => {
+		const { app, transport } = openOne();
+		app.stopFleetAgent("a1");
+		const stopId = sentOf(transport, "subagentStop").at(-1)!.requestId!;
+		app.steerFleetAgent("a1", "second");
+		const steerId = sentOf(transport, "subagentSteer").at(-1)!.requestId!;
+		expect(app.fleetControl("a1")).toEqual({ phase: "pending", verb: "steer" });
+
+		answer(transport, stopId, { ok: true, agentId: "a1", settled: true });
+		expect(app.fleetControl("a1")).toEqual({ phase: "done", verb: "stop", outcome: { ok: true, agentId: "a1", settled: true } });
+
+		answer(transport, steerId, { ok: false, agentId: "a1", code: "not-running", message: "Agent is not running" });
+		expect(app.fleetControl("a1")).toEqual({
+			phase: "done",
+			verb: "steer",
+			outcome: { ok: false, agentId: "a1", code: "not-running", message: "Agent is not running" },
+		});
+	});
+
+	it("lands a late answer on the chat that asked, not the one now on screen", () => {
+		const { app, transport } = openTwo();
+		app.openSession("/tmp/a.jsonl");
+		expect(app.activeChatId).toBe(app.chats[0]!.id);
+		app.stopFleetAgent("a1");
+		const requestId = sentOf(transport, "subagentStop").at(-1)!.requestId!;
+
+		app.openSession("/tmp/b.jsonl");
+		expect(app.activeChatId).toBe(app.chats[1]!.id); // control: the other conversation is on screen now
+
+		answer(transport, requestId, { ok: true, agentId: "a1", settled: true });
+		expect(app.chats[0]!.fleetControls?.a1?.phase).toBe("done");
+		// The chat on screen never pressed anything, so it has no outcome to show.
+		expect(app.chats[1]!.fleetControls).toBeUndefined();
+		expect(app.fleetControl("a1")).toBeUndefined();
+	});
+
+	// No optimistic status, at the layer that could invent one: a control writes its own state and the row's
+	// own fields, which the page reads as `data-status`, stay whatever the last frame said.
+	it("does not touch the row it stopped, before or after the answer", () => {
+		const { app, transport } = openOne();
+		const chat = app.chats[0]!;
+		expect(chat.fleet?.agents.a1?.status).toBe("running");
+
+		app.stopFleetAgent("a1");
+		expect(chat.fleet?.agents.a1?.status).toBe("running"); // control: pending, and still `running`
+		answer(transport, sentOf(transport, "subagentStop").at(-1)!.requestId!, { ok: true, agentId: "a1", settled: true });
+		expect(chat.fleet?.agents.a1?.status).toBe("running"); // and after a confirmed stop, still so
+
+		// A frame is what moves a row, and only a frame.
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: { a1: agent({ status: "stopped" }) } });
+		expect(chat.fleet?.agents.a1?.status).toBe("stopped");
+	});
+
+	// A control that was answered has no wait left to fire: the timer runs out against a retired request and
+	// leaves the row alone, rather than rewriting a confirmed stop into "unknown" half a minute later.
+	it("retires its wait when the answer arrives", () => {
+		vi.useFakeTimers();
+		const { app, transport } = openOne();
+		app.stopFleetAgent("a1");
+		answer(transport, sentOf(transport, "subagentStop").at(-1)!.requestId!, { ok: true, agentId: "a1", settled: true });
+
+		vi.advanceTimersByTime(FLEET_CONTROL_WAIT_MS * 2);
+		expect(app.fleetControl("a1")).toEqual({ phase: "done", verb: "stop", outcome: { ok: true, agentId: "a1", settled: true } });
+	});
+
+	// The page's own bound, for a socket that answers nothing. Without it the row says "stopping…" until the
+	// page is closed, which is the dead-spinner state the fleet section was built to avoid.
+	it("gives up in bounded time, and does not take an answer that arrives afterwards", () => {
+		vi.useFakeTimers();
+		const { app, transport } = openOne();
+		app.stopFleetAgent("a1");
+		const requestId = sentOf(transport, "subagentStop").at(-1)!.requestId!;
+		expect(app.fleetControl("a1")).toEqual({ phase: "pending", verb: "stop" });
+
+		vi.advanceTimersByTime(FLEET_CONTROL_WAIT_MS);
+		expect(app.fleetControl("a1")).toEqual({
+			phase: "done",
+			verb: "stop",
+			outcome: { ok: false, agentId: "a1", code: "no-answer", message: "" },
+		});
+
+		// A server that answers late has a real answer, and it is still not worth contradicting the row that
+		// has already told the operator the outcome is unknown.
+		answer(transport, requestId, { ok: true, agentId: "a1", settled: true });
+		expect(app.fleetControl("a1")?.phase).toBe("done");
+		expect(app.fleetControl("a1")).toEqual({
+			phase: "done",
+			verb: "stop",
+			outcome: { ok: false, agentId: "a1", code: "no-answer", message: "" },
+		});
+		// One request, no retry, and the wait retired rather than left to fire again.
+		vi.advanceTimersByTime(FLEET_CONTROL_WAIT_MS);
+		expect(sentOf(transport, "subagentStop")).toHaveLength(1);
+	});
+
+	// A frame answering a control the page never made, or one whose wait already ran out, writes nothing: no
+	// lane, no row, no crash.
+	it("drops a control answer that belongs to no row on this page", () => {
+		const { app, transport } = openOne();
+		expect(() => answer(transport, "never-asked", { ok: true, agentId: "a1", settled: true })).not.toThrow();
+		expect(app.chats[0]!.fleetControls).toBeUndefined();
+	});
+
+	it("drops the pressed control when the conversation is rebound", () => {
+		const { app, transport } = openOne();
+		const chat = app.chats[0]!;
+		app.stopFleetAgent("a1");
+		expect(chat.fleetControls?.a1?.phase).toBe("pending"); // control
+
+		transport.emit({ type: "error", message: "unknown conversation c1", code: "unknownConversation", conversationId: "c1" });
+		const reopened = sentOf(transport, "switchSession").at(-1)!;
+		transport.emit({ type: "result", requestId: reopened.requestId!, conversationId: "c9", sessionPath: "/tmp/a.jsonl" });
+
+		expect(chat.conversationId).toBe("c9"); // control: the rebind happened
+		expect(chat.fleetControls).toBeUndefined();
+		expect(app.fleetControl("a1")).toBeUndefined();
+	});
+
+	it("does nothing when there is no conversation on screen", () => {
+		const transport = new FakeTransport();
+		const app = new FlypiAppState(transport);
+		expect(app.chats).toHaveLength(0);
+		expect(() => app.stopFleetAgent("a1")).not.toThrow();
+		expect(() => app.steerFleetAgent("a1", "anything")).not.toThrow();
+		expect(sentOf(transport, "subagentStop")).toHaveLength(0);
+		expect(sentOf(transport, "subagentSteer")).toHaveLength(0);
+		expect(app.fleetControl("a1")).toBeUndefined();
 	});
 });

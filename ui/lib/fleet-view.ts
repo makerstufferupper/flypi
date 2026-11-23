@@ -13,7 +13,7 @@
  *
  * Types only from the server, so nothing of `src/server/*` enters the browser bundle.
  */
-import type { FleetRow, SubagentsSnapshot } from "../../src/server/protocol.ts";
+import type { FleetRow, SubagentsSnapshot, SubagentControl, SubagentControlCode } from "../../src/server/protocol.ts";
 // A value import, unlike the type-only one above, and deliberately so: `src/shared/transcript.ts` is already
 // in the browser bundle (`ui/lib/app-state.svelte.ts:15`), and pricing a row twice — here and in the sidebar
 // — is exactly the drift that file's `costOf` exists to prevent.
@@ -62,9 +62,91 @@ const FAILURE: Record<FleetTranscriptFailure, string> = {
 
 /** While the read is outstanding. The wait is bounded (`FLEET_READ_WAIT_MS`), so this line always ends. */
 const READING = "reading this agent's transcript…";
-
 /** An agent that wrote a transcript and put nothing in it — not a failure, and not a blank panel either. */
 const EMPTY_TRANSCRIPT = "this transcript holds nothing.";
+
+/**
+ * What one row's control asked the host to do, and what came back
+ * (`.scratch/plans/t46-6-plan.md` decisions 7 and 10; the wire is `SubagentControl`).
+ *
+ * Two phases and no third: a row the operator never pressed has **no entry at all** in the page's state, which
+ * is what keeps a fleet of eleven rows from rendering eleven sentences about controls nobody pressed. And the
+ * phase is the whole in-flight story — the row's own `status` comes from fleet frames and a control never
+ * touches it, so a stop that has not answered cannot repaint its row as stopped (`.scratch/live/t46-6-spike.md`
+ * measured a real stop taking 628 ms to unwind, and `settled: false` can take the whole 5 s bound).
+ */
+export type FleetControl =
+	| { phase: "pending"; verb: FleetControlVerb }
+	| { phase: "done"; verb: FleetControlVerb; outcome: SubagentControl };
+
+/** The two controls a row has. `stop` reaches one agent; see `STOPPED` for why that is said out loud. */
+export type FleetControlVerb = "stop" | "steer";
+
+/**
+ * The one line a row's control shows. Composed here for the reason every other fleet string is: the panel
+ * iterates and this module decides, and an interpolated multi-branch sentence in markup is what spends the
+ * `ui/**` branch floor.
+ */
+export function controlLine(control: FleetControl): string {
+	if (control.phase === "pending") return control.verb === "stop" ? STOPPING : STEERING;
+	const outcome = control.outcome;
+	if (outcome.ok) {
+		// A steer's success always carries `settled: false` — there is nothing to settle — so the settle flag is
+		// read for a stop only. Decision 10: the reply was a success; `settled` says how far it got.
+		if (control.verb === "steer") return STEERED;
+		return outcome.settled ? STOPPED : STOP_UNSETTLED;
+	}
+	// `bad-request` is the one refusal that quotes the host, because the host's sentence *is* the reason: what it
+	// wanted changed between the two of them. The others name a state of the agent, which the host words do not
+	// explain to anyone who has not read `$SA`.
+	return outcome.code === "bad-request" ? `${REFUSAL_PREFIX}${outcome.message}` : REFUSAL[outcome.code];
+}
+
+const STOPPING = "stopping this agent…";
+const STEERING = "sending to this agent…";
+/**
+ * Decision 7: the caveat is the sentence, not a footnote. Upstream `abort()` mutates one record and
+ * `waitForSettled` merely waits for that agent's tree, so a parent's children keep running — and an operator who
+ * believed Stop killed the tree is wrong in the dangerous direction.
+ */
+const STOPPED = "stopped — only this agent; anything it spawned is still running.";
+/** `settled: false` is not a failure: the stop was requested, and the agent has not finished unwinding yet. */
+const STOP_UNSETTLED = "stop requested — this agent is still unwinding; anything it spawned is still running.";
+const STEERED = "sent — this agent has your message.";
+
+/**
+ * The four refusals the page words itself. `owned` is the row's own `NO_CONTROL` claim in the host's mouth, so
+ * the sentence on an owned row and the refusal on a row that offered a control cannot tell two stories —
+ * `fleet-view.test.ts` holds them to the same two words.
+ */
+const REFUSAL: Record<Exclude<SubagentControlCode, "bad-request">, string> = {
+	owned: "the host will not touch it — a parent agent or a workflow owns this agent.",
+	"not-found": "that agent is gone from this conversation.",
+	"not-running": "that agent already finished.",
+	/**
+	 * The one sentence that must claim nothing. Silence on this channel is what an extension that is not
+	 * installed looks like, and a stop whose reply never arrived may have stopped the agent anyway — so this
+	 * says the outcome is unknown rather than picking the story that reads better.
+	 */
+	"no-answer": "the host answered nothing — the outcome is unknown, and this agent may have stopped anyway.",
+};
+
+/** The fifth refusal: the host's own words, which are the reason (`src/server/subagent-control.ts` kept them verbatim). */
+const REFUSAL_PREFIX = "the host refused the request: ";
+
+/**
+ * Why a row's steer box cannot be sent: the box is empty, or a control is already outstanding on that row.
+ * Decided here, with `controlBusy`, so the button's `disabled` and the panel's click handler cannot disagree
+ * about which click is a send.
+ */
+export function steerSendable(draft: string, busy: boolean): boolean {
+	return !busy && draft.trim().length > 0;
+}
+
+/** Is one row's control in flight? The panel needs it for both buttons, and a row never pressed is not busy. */
+export function controlBusy(control: FleetControl | undefined): boolean {
+	return control?.phase === "pending";
+}
 
 export type FleetNode =
 	| { kind: "agent"; row: FleetRow; children: FleetNode[] }
