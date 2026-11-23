@@ -21,6 +21,9 @@ const commandExtras: Partial<Record<string, object>> = {
 	saveSecrets: { secrets: [] },
 	saveMemory: { memories: [] },
 	subagents: { conversationId: "c1" },
+	// The tenth resource is addressed by a conversation **and** a row of it (T46.6.1): both halves are required,
+	// and neither of them is a path — the server resolves the row to the file it persisted.
+	subagentTranscript: { conversationId: "c1", agentId: "agent-1" },
 };
 
 describe("the resource table cannot drift from the protocol", () => {

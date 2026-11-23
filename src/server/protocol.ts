@@ -585,6 +585,100 @@ export const SubagentsSnapshot = Type.Object({
 export type SubagentsSnapshot = Static<typeof SubagentsSnapshot>;
 
 /**
+ * One subagent's own transcript, read for the drilldown (T46.6.1).
+ *
+ * The **second resource addressed to a conversation's row** rather than to the process, and the reason it needs
+ * a second one is that a child is not a conversation: `switchSession` refuses a child path on purpose
+ * (`src/server/session-registry.ts:331`), so the page cannot open one the way it opens a chat.
+ *
+ * Two invariants are declared here rather than only observed:
+ *
+ * - **No path, in either direction.** The command names a conversation and an agent id; the server resolves
+ *   that pair to the row's own `sessionFile` and answers with entries. No frame the browser can read carries a
+ *   filesystem path field, and every object below is `additionalProperties: false` — typebox leaves an object
+ *   open by default, so that is what makes a leaked `sessionFile` a refused frame instead of a passing one (the
+ *   same reasoning as `FleetRowSchema`'s `outputFile`).
+ * - **The page's own message shape.** `entries` is `RenderedMessage[]`, block for block what `renderMessage()`
+ *   (`src/shared/transcript.ts`) produces for the live stream, declared a second time here the way
+ *   `FleetRowSchema` re-declares `FleetRow` (nothing is generated between the two). The pairing is pinned in
+ *   `tests/server/protocol.test.ts` by two assignments `npm run typecheck` reads, in both directions.
+ */
+
+/**
+ * One rendered block — `RenderedBlock` (`src/shared/transcript.ts`) on the wire. `args` is a tool call's
+ * arguments, arbitrary JSON, so it stays pi's own `unknown` rather than a shape nobody authored; every string
+ * inside it has been through `redactSecrets` before it reaches here.
+ */
+const RenderedBlockSchema = Type.Union([
+	Type.Object({ kind: Type.Literal("text"), text: Type.String() }, { additionalProperties: false }),
+	Type.Object({ kind: Type.Literal("image"), data: Type.String(), mimeType: Type.String() }, { additionalProperties: false }),
+	Type.Object({ kind: Type.Literal("thinking"), text: Type.String() }, { additionalProperties: false }),
+	Type.Object({ kind: Type.Literal("tool-call"), id: Type.String(), name: Type.String(), args: Type.Unknown() }, { additionalProperties: false }),
+	Type.Object({ kind: Type.Literal("tool-result"), id: Type.String(), name: Type.String(), output: Type.String(), isError: Type.Boolean() }, { additionalProperties: false }),
+]);
+
+/** `RenderedUsage`, flattened to the numbers a chat shows. `cost` is a number here, not pi's `cost` object. */
+const RenderedUsageSchema = Type.Object(
+	{ input: Type.Number(), output: Type.Number(), cacheRead: Type.Number(), cacheWrite: Type.Number(), totalTokens: Type.Number(), cost: Type.Number() },
+	{ additionalProperties: false },
+);
+
+/** One message of a child's transcript. No `seq`: that belongs to a conversation's event log, and a child's file has none. */
+export const SubagentTranscriptEntry = Type.Object(
+	{
+		role: Type.String(),
+		blocks: Type.Array(RenderedBlockSchema),
+		/** Absent for the messages that produced no model call — a user turn, a tool result. */
+		usage: Type.Optional(RenderedUsageSchema),
+	},
+	{ additionalProperties: false },
+);
+
+/**
+ * Why one agent's transcript could not be shown, as a closed union so the page renders each without parsing
+ * prose. Exactly three, and the middle one is the **common case rather than an error**: nested and
+ * workflow-owned children never persist a session at all (`$SA/src/index.ts:521` is top-level-only), so most
+ * rows have nothing to open and the panel says so the way it already says a row cannot be steered.
+ */
+const SubagentTranscriptReason = Type.Union([
+	/** No such id in *that* conversation's fleet. Agent ids do not cross conversations (§Spike), so a row from
+	 *  another chat reads as this rather than as a crash or — worse — as that other chat's transcript. */
+	Type.Literal("unknown-agent"),
+	/** The row exists and has no persisted transcript. */
+	Type.Literal("no-transcript"),
+	/** A `sessionFile` exists and cannot be opened or parsed — including one outside flypi's own tree. */
+	Type.Literal("unreadable"),
+]);
+
+/**
+ * The answer: the entries, or one of the three reasons. A union rather than one object with optional halves,
+ * so an answer cannot carry both and a refusal cannot carry a transcript.
+ */
+export const SubagentTranscript = Type.Union([
+	Type.Object({ ok: Type.Literal(true), agentId: Id, entries: Type.Array(SubagentTranscriptEntry) }, { additionalProperties: false }),
+	Type.Object({ ok: Type.Literal(false), agentId: Id, reason: SubagentTranscriptReason }, { additionalProperties: false }),
+]);
+
+export type SubagentTranscript = Static<typeof SubagentTranscript>;
+
+/**
+ * Ask for one subagent's transcript — read-only, redacted at the exit, and addressed by **conversation plus
+ * agent id** and by nothing else.
+ *
+ * There is deliberately **no path field** on this command. The client has never seen one (the `subagents` frame
+ * and snapshot carry `sessionFile` for the row, and T46.5 keeps it off the page; `.scratch/plans/t46-6-plan.md`
+ * decision 3), and a path it invented is not a file flypi would open: `sessionFileIn` exists precisely to refuse
+ * a client-named path, and it still does. The `agentId` is the same 1..512 string `FleetRowSchema.id` declares,
+ * because it is the row's own id.
+ */
+export const SubagentTranscriptCommand = Type.Object({
+	type: Type.Literal("subagentTranscript"),
+	conversationId: Id,
+	agentId: Id,
+	requestId: Type.Optional(RequestId),
+});
+
+/**
  * Which pi answers, what is on disk to move to, and what the daemon's daily registry answer said (Phase 8.4,
  * docs/pi-upgrades.md). `latest`/`next` are absent until the daemon has asked — the request itself reaches no
  * network, the same rule `packages` follows.
@@ -842,6 +936,7 @@ export const ClientCommandSchema = Type.Union([
 	SubagentAgentsCommand,
 	ImportSubagentAgentsCommand,
 	SubagentsCommand,
+	SubagentTranscriptCommand,
 	PiVersionsCommand,
 	PiCheckCommand,
 	UsePiCommand,
@@ -1134,6 +1229,7 @@ export const ResultFrame = Type.Object({
 	packages: Type.Optional(PackagesSnapshot),
 	subagentAgents: Type.Optional(SubagentAgentsSnapshot),
 	subagents: Type.Optional(SubagentsSnapshot),
+	subagentTranscript: Type.Optional(SubagentTranscript),
 	pi: Type.Optional(PiVersions),
 	scheduler: Type.Optional(SchedulerSnapshot),
 	secrets: Type.Optional(SecretsSnapshot),

@@ -53,6 +53,9 @@ export const PI_COMPAT: { imports: PiImport[]; deep: PiDeepImport[] } = {
 				"getAgentDir",
 				"getPackageDir",
 				"parseFrontmatter",
+				// The child transcript reader parses a persisted session file with pi's own line reader rather than
+				// opening it as a session, which can rewrite the file (src/server/subagent-transcript.ts).
+				"parseSessionEntries",
 				"createEventBus",
 				"createMcpExtension",
 				"createToolSearchExtension",
@@ -73,6 +76,7 @@ export const PI_COMPAT: { imports: PiImport[]; deep: PiDeepImport[] } = {
 				"McpServerEntry",
 				"PackageSource",
 				"SessionEntry",
+				"SessionMessageEntry",
 			],
 		},
 		{ specifier: "@earendil-works/pi-mcp", values: ["McpClient", "StreamableHttpTransport"], types: [] },

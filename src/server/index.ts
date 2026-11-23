@@ -75,7 +75,7 @@ export interface FlypiServerOptions {
 	 */
 	interruptedRun?: (sessionFile: string) => InterruptedRun | undefined;
 	/**
-	 * Resource commands beyond the nine — only a test's fake resource needs them today
+	 * Resource commands beyond the ten — only a test's fake resource needs them today
 	 * (tests/server/resources-server.test.ts): a parse schema that also accepts the fake commands, and
 	 * the fake implementations, merged over the built-ins so a name here replaces that resource's server side.
 	 * The schema must stay a union *over* `ClientCommandSchema` that only adds command names: the parse
@@ -120,7 +120,7 @@ export async function startFlypiServer(options: FlypiServerOptions): Promise<Fly
 	const host = options.host ?? "127.0.0.1";
 	const token = options.token ?? randomUUID();
 	const registry = options.registry;
-	// The resource dispatcher (src/server/resources-server.ts): one command→resource lookup for the nine
+	// The resource dispatcher (src/server/resources-server.ts): one command→resource lookup for the ten
 	// snapshots, so no `case` below guards, calls and replies for a resource by hand.
 	const builtResources = resourceEntries({
 		paths: registry.paths,
@@ -134,6 +134,10 @@ export async function startFlypiServer(options: FlypiServerOptions): Promise<Fly
 		// The one resource read through a conversation: the dispatcher hands the whole parsed command to `run`,
 		// so the asking command's `conversationId` reaches this reader and no `case` in the switch is involved.
 		subagents: (conversationId) => registry.fleetSnapshot(conversationId),
+		// The same routing, one row deeper: the transcript of *one* agent of that conversation. Both halves of the
+		// address come off the parsed command, and the file is the row's own (`src/server/session-registry.ts`) —
+		// adding this read cost no `case` here, because the dispatcher is generic.
+		subagentTranscript: (conversationId, agentId) => registry.subagentTranscript(conversationId, agentId),
 	});
 	const resourceCommands = commandTargets({ ...builtResources, ...options.resources });
 
@@ -290,7 +294,7 @@ export async function startFlypiServer(options: FlypiServerOptions): Promise<Fly
 			};
 
 			try {
-				// One dispatcher for the nine resources: guard → call → reply the snapshot on its field.
+				// One dispatcher for the ten resources: guard → call → reply the snapshot on its field.
 				// A string answer is a refused action (`usePi` says why rather than showing a snapshot) and a
 				// null one the bare ack the pi switch sends before it restarts.
 				const resource = resourceCommands.get(command.type);

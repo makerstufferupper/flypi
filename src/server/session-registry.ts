@@ -17,11 +17,12 @@ import { flypiPaths, type FlypiPaths } from "../agent/paths.ts";
 import { closeFleet, type FleetStore, installFleetBus, openFleet } from "../agent/fleet.ts";
 import { createFlypiSession, type FlypiModel, type FlypiSession, type FlypiThinkingLevel } from "../agent/runtime.ts";
 import { createTurnDriver, turnInput, type TurnDriver } from "../agent/turn.ts";
+import { readSubagentTranscript } from "./subagent-transcript.ts";
 import type { SecretStore } from "../secrets/vault.ts";
 import type { FlypiAttachment } from "../shared/attachments.ts";
 import { EventLog } from "./event-log.ts";
 import { createExtensionUiBridge } from "./extension-ui.ts";
-import type { CommandRow, DebugInfo, ExtensionUiFrame, SessionSummary, SubagentsFrame, SubagentsSnapshot } from "./protocol.ts";
+import type { CommandRow, DebugInfo, ExtensionUiFrame, SessionSummary, SubagentTranscript, SubagentsFrame, SubagentsSnapshot } from "./protocol.ts";
 import type { FlypiMessage } from "../shared/transcript.ts";
 
 /** `at` is when this process saw the event (src/server/event-log.ts); a listener that does not need the
@@ -403,6 +404,51 @@ export class SessionRegistry {
 	fleetSnapshot(conversationId?: string): SubagentsSnapshot {
 		if (!conversationId) throw new Error("the subagents snapshot needs a conversation id");
 		return this.get(conversationId).fleet.snapshot();
+	}
+
+	/**
+	 * One subagent's own transcript, for the drilldown (T46.6.1, `.scratch/plans/t46-6-plan.md` decisions 2-4).
+	 *
+	 * The address is a conversation plus an agent id, and the path is derived from them **here**: agent id → this
+	 * conversation's fleet row → the row's own `sessionFile`. That is the whole reason the command carries no path
+	 * field and the answer carries none either.
+	 *
+	 * `sessionFileIn` (above) is deliberately **not** applied. It prefix-checks against `paths.sessionsDir` and
+	 * refuses every child path — children are persisted under `<agentDir>/sessions/--data--/`, not in flypi's own
+	 * sessions dir — and widening it would loosen the guard that protects the *client*-supplied case
+	 * (`switchSession`, `deleteSession`). That is a different threat from this one: no part of this path came off
+	 * the wire, and a request that names a path anyway is not a shape the schema has (`SubagentTranscriptCommand`,
+	 * `src/server/protocol.ts`).
+	 *
+	 * What still bounds the read, in order: the id must name a row of **this** conversation's fleet store; the
+	 * row's `sessionFile` must resolve inside `paths.root`, flypi's own tree, which is the invariant
+	 * `assertFlypiOwned` (`src/agent/paths.ts:96`) holds for every other file flypi touches — the bound is not
+	 * cosmetic, because a row's `sessionFile` reaches a live store out of the conversation's persisted
+	 * `subagents:record` entries (`reconstruct`, `src/agent/fleet.ts`), so it is content read off a session file
+	 * rather than a path anyone vouched for; and what leaves is entries with this process's vault values replaced,
+	 * never the path (`src/server/subagent-transcript.ts`).
+	 */
+	subagentTranscript(conversationId: string, agentId: string): SubagentTranscript {
+		// The same snapshot the `subagents` resource serves, so there is one read of the fleet rather than two:
+		// `sessionFile` is deliberately not one of the four fields `redactedRow` rewrites (`src/agent/fleet.ts`),
+		// so the path arrives here exactly as the store holds it.
+		const row = this.get(conversationId).fleet.snapshot().agents[agentId];
+		if (!row) return { ok: false, agentId, reason: "unknown-agent" };
+		// The common case, and not an error: nested and workflow-owned children never persist a session at all
+		// (`$SA/src/index.ts:521` is top-level-only), and a top-level run with `persist_session: false` reaches no
+		// file either. There is nothing to open, and the page says so the way it says a row cannot be steered.
+		if (!row.sessionFile) return { ok: false, agentId, reason: "no-transcript" };
+		// `resolve` first: the stored path is absolute in practice, and a relative one must be read against this
+		// process's cwd rather than trusted to have been.
+		const target = resolve(row.sessionFile);
+		if (!target.startsWith(`${this.layout.root}/`)) return { ok: false, agentId, reason: "unreadable" };
+		try {
+			return { ok: true, agentId, entries: readSubagentTranscript(target) };
+		} catch {
+			// Gone, unreadable, or not a pi session — one reason for three states, because the page's action is
+			// the same for all three and the file's own words would name a path the browser must never see.
+			return { ok: false, agentId, reason: "unreadable" };
+		}
 	}
 
 	/**

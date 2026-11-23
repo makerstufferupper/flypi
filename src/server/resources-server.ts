@@ -17,7 +17,7 @@ import { FlypiConfigError } from "../agent/runtime.ts";
 import { mcpStatus } from "../agent/mcp-status.ts";
 import type { FlypiPaths } from "../agent/paths.ts";
 import { COMMAND_TO_RESOURCE, RESOURCES, type ResourceName } from "../shared/resources.ts";
-import type { ClientCommand, PiVersions, SchedulerSnapshot, SubagentsSnapshot } from "./protocol.ts";
+import type { ClientCommand, PiVersions, SchedulerSnapshot, SubagentTranscript, SubagentsSnapshot } from "./protocol.ts";
 import type { MemoryApi } from "./memory-api.ts";
 import type { SecretsApi } from "./secrets-api.ts";
 
@@ -92,6 +92,12 @@ export interface ResourceDeps {
 	 * spawned it, so the reader gets the asking command's `conversationId` and answers for it alone.
 	 */
 	subagents?: (conversationId?: string) => SubagentsSnapshot;
+	/**
+	 * One subagent's own transcript (T46.6.1). Addressed by the pair that identifies a row, and by nothing else:
+	 * the server resolves that pair to the session file the row persisted, so **no path is ever asked for** and
+	 * none is ever answered with (`src/server/session-registry.ts`, `.scratch/plans/t46-6-plan.md` decision 3).
+	 */
+	subagentTranscript?: (conversationId: string, agentId: string) => SubagentTranscript;
 	secrets?: SecretsApi;
 	memory?: MemoryApi;
 }
@@ -135,7 +141,7 @@ async function agentTypesSnapshot(paths: FlypiPaths, imported?: AgentImportRepor
 	}
 }
 
-/** The nine built-in resources, from the shared table's command names and this process's `deps`. */
+/** The ten built-in resources, from the shared table's command names and this process's `deps`. */
 export function resourceEntries(deps: ResourceDeps): Record<ResourceName, BuiltInResourceEntry> {
 	// The commands and fields come from RESOURCES (src/shared/resources.ts), so the dispatcher and the
 	// protocol cannot drift; only the two commands the table cannot name (rollbackPi, piCheck) are added below.
@@ -271,6 +277,27 @@ export function resourceEntries(deps: ResourceDeps): Record<ResourceName, BuiltI
 				// `run`, so `conversationId` is the routing and dropping it is not a smaller read, it is a
 				// different — wrong — conversation.
 				read: (command) => deps.subagents!(command.conversationId),
+			},
+		},
+		subagentTranscript: {
+			field: RESOURCES.subagentTranscript.field,
+			impl: {
+				// Guarded for the same reason `subagents` is: optional in `deps`, so a process with no conversations
+				// refuses in a sentence rather than answering an empty transcript — which would be indistinguishable
+				// from a child that said nothing.
+				available: () => deps.subagentTranscript !== undefined,
+				unavailable: {
+					read: "this flypi process has no subagent transcripts to read — `flypi start` serves the conversations that have one",
+					write: "this flypi process has no subagent transcripts to read — `flypi start` serves the conversations that have one",
+				},
+				// Both halves of the address come from the command, and only those two: the handler is handed the
+				// parsed command, whose schema declares no path, so a client cannot add one it wants opened. The
+				// outcome — entries or one of three reasons — is the answer itself, not a guard: a row with no
+				// transcript is a fact about the child, not about this process.
+				read: (command) => {
+					const asked = command as CommandOf<"subagentTranscript">;
+					return deps.subagentTranscript!(asked.conversationId, asked.agentId);
+				},
 			},
 		},
 	};

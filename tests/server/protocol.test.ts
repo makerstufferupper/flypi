@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { Static } from "typebox";
 import { type FleetRow, reduceFleet } from "../../src/agent/fleet.ts";
 import {
 	checkServerFrame,
@@ -8,12 +9,15 @@ import {
 	FleetRowSchema,
 	parseClientCommand,
 	PROTOCOL_VERSION,
+	SubagentTranscriptEntry,
 	SubagentsFrame,
 	SubagentsSnapshot,
 	type ClientCommand,
 	type EventFrame,
+	type SubagentTranscript,
 } from "../../src/server/protocol.ts";
 import { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES } from "../../src/shared/attachments.ts";
+import { renderMessage, type FlypiMessage, type RenderedMessage } from "../../src/shared/transcript.ts";
 
 const commands: ClientCommand[] = [
 	{ type: "prompt", conversationId: "c1", text: "hello" },
@@ -81,6 +85,9 @@ const commands: ClientCommand[] = [
 	// The fleet snapshot is the first resource whose answer belongs to a conversation rather than to the
 	// process, so the command names the conversation it asks about, as `prompt`/`resume`/`renameSession` do.
 	{ type: "subagents", conversationId: "c1", requestId: "r24" },
+	// The drilldown read (T46.6.1): one agent's own transcript, addressed by the pair that identifies the row.
+	// **No path is on this command** — the server resolves the agent id to the file, so a client cannot name one.
+	{ type: "subagentTranscript", conversationId: "c1", agentId: "agent-1", requestId: "r25" },
 ];
 
 describe("protocol: client commands round-trip through the schemas", () => {
@@ -564,6 +571,101 @@ describe("protocol: the subagents snapshot command and the result field", () => 
 		// `SubagentsSnapshot` is `additionalProperties: false`, so the one field that belongs to the *push*
 		// rather than to the answer — the conversation it was routed to — cannot ride in inside the snapshot.
 		expect(checkServerFrame({ type: "result", requestId: "r24", subagents: { ...subagents, conversationId: "c1" } }).ok).toBe(false);
+	});
+});
+
+/**
+ * The drilldown read (T46.6.1): the `subagentTranscript` command, and the field of the same name that answers it.
+ *
+ * Two invariants are pinned here because they are properties of the **frame**, not of the server: **no path in
+ * either direction** (the command names a conversation and an agent; the answer carries entries) and **the
+ * page's own message shape** (`entries` is `RenderedMessage[]`, what `renderMessage()` produces, so the
+ * drilldown needs no second renderer). Both objects under the answer are `additionalProperties: false`, which is
+ * what turns "we do not send paths" from a habit into something the protocol refuses — typebox leaves an object
+ * open by default, the same exposure `FleetRowSchema`'s note describes.
+ */
+describe("protocol: the subagentTranscript command and its result field", () => {
+	/** One entry per `RenderedBlock` kind, at once: no single child message has all five, and one
+	 *  `checkServerFrame` call should walk the whole union. */
+	const entry = {
+		role: "assistant",
+		blocks: [
+			{ kind: "text", text: "listed the files" },
+			{ kind: "thinking", text: "a listing was asked for" },
+			{ kind: "image", data: "aGVsbG8=", mimeType: "image/png" },
+			{ kind: "tool-call", id: "call-1", name: "bash", args: { command: "ls" } },
+			{ kind: "tool-result", id: "call-1", name: "bash", output: "README.md", isError: false },
+		],
+		usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 12, cost: 0.001 },
+	};
+	const result = (subagentTranscript: unknown) => ({ type: "result", requestId: "r25", subagentTranscript });
+	const answer = { ok: true, agentId: "agent-1", entries: [entry] };
+
+	it("asks for one agent of one conversation, and refuses a command that names neither", () => {
+		expect(parseClientCommand('{"type":"subagentTranscript","conversationId":"c1","agentId":"agent-1","requestId":"r25"}').ok).toBe(true);
+		for (const raw of [
+			'{"type":"subagentTranscript"}',
+			// The agent id is half the address: without it there is nothing to resolve.
+			'{"type":"subagentTranscript","conversationId":"c1"}',
+			// And so is the conversation — an agent id alone belongs to no fleet (`§Spike`: ids do not cross).
+			'{"type":"subagentTranscript","agentId":"agent-1"}',
+			'{"type":"subagentTranscript","conversationId":"c1","agentId":""}',
+			'{"type":"subagentTranscript","conversationId":"c1","agentId":7}',
+		]) {
+			expect(parseClientCommand(raw).ok, raw).toBe(false);
+		}
+	});
+
+	it("answers on the `subagentTranscript` field with the page's own message shape", () => {
+		expect(checkServerFrame(result(answer)).ok).toBe(true);
+		// A child that said nothing yet is an empty transcript, not a missing field.
+		expect(checkServerFrame(result({ ok: true, agentId: "agent-1", entries: [] })).ok).toBe(true);
+		// `usage` is the one optional field a rendered message has — a user turn carries none.
+		const { usage: _usage, ...noUsage } = entry;
+		expect(checkServerFrame(result({ ok: true, agentId: "agent-1", entries: [noUsage] })).ok).toBe(true);
+		// Half an answer is not: a page cannot tell an empty transcript from a read that lost its entries.
+		expect(checkServerFrame(result({ ok: true, agentId: "agent-1" })).ok).toBe(false);
+		// A block of a kind the mapper cannot produce, and a block missing its text.
+		expect(checkServerFrame(result({ ok: true, agentId: "agent-1", entries: [{ role: "assistant", blocks: [{ kind: "html", html: "<b>" }] }] })).ok).toBe(false);
+		expect(checkServerFrame(result({ ok: true, agentId: "agent-1", entries: [{ role: "assistant", blocks: [{ kind: "text" }] }] })).ok).toBe(false);
+	});
+
+	it("names one of exactly three reasons, and no prose", () => {
+		for (const reason of ["unknown-agent", "no-transcript", "unreadable"]) {
+			expect(checkServerFrame(result({ ok: false, agentId: "agent-1", reason })).ok, reason).toBe(true);
+		}
+		// A fourth reason is one the page's `switch` has no branch for, and a sentence is worse: the page must
+		// render each outcome without parsing prose (`tests/server/subagent-transcript.test.ts` asserts them all).
+		for (const reason of ["permission-denied", "the file was not readable"]) {
+			expect(checkServerFrame(result({ ok: false, agentId: "agent-1", reason })).ok, reason).toBe(false);
+		}
+		// A refusal cannot carry entries, and an answer cannot carry a reason.
+		expect(checkServerFrame(result({ ok: false, agentId: "agent-1", reason: "unreadable", entries: [] })).ok).toBe(false);
+		expect(checkServerFrame(result({ ok: true, agentId: "agent-1", entries: [], reason: "no-transcript" })).ok).toBe(false);
+		expect(checkServerFrame(result({ ok: false, agentId: "agent-1" })).ok).toBe(false);
+	});
+
+	it("refuses a frame that puts a host path on the wire", () => {
+		// The field the fleet row carries, the same field on an entry, a path under another name, and a path on a
+		// block: all four are refused rather than passed through, because nothing under the answer declares one.
+		expect(checkServerFrame(result({ ...answer, sessionFile: "/h/.flypi/agent/sessions/child.jsonl" })).ok).toBe(false);
+		expect(checkServerFrame(result({ ...answer, entries: [{ ...entry, sessionFile: "/h/x.jsonl" }] })).ok).toBe(false);
+		expect(checkServerFrame(result({ ...answer, entries: [{ ...entry, path: "/h/x.jsonl" }] })).ok).toBe(false);
+		expect(checkServerFrame(result({ ok: true, agentId: "agent-1", entries: [{ role: "user", blocks: [{ kind: "text", text: "x", file: "/h/x.jsonl" }] }] })).ok).toBe(false);
+		// And the answer's own shape still holds without it.
+		expect(checkServerFrame(result(answer)).ok).toBe(true);
+	});
+
+	it("is the same shape the page already renders, in both directions", () => {
+		// These two assignments are the assertion, and `npm run typecheck` is what runs them — the pin
+		// `FleetRow`/`FleetRowSchema` has, for a pair nothing generates between.
+		// The mapper's output has to be a legal entry (this is what the server returns)…
+		const rendered: RenderedMessage = renderMessage({ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 0 } as FlypiMessage);
+		const onTheWire: Static<typeof SubagentTranscriptEntry> = rendered;
+		// …and an entry the schema accepts has to be something the page's existing renderer already takes.
+		const backOnThePage: RenderedMessage = onTheWire;
+		const whole: SubagentTranscript = { ok: true, agentId: "agent-1", entries: [backOnThePage] };
+		expect(whole.ok).toBe(true);
 	});
 });
 

@@ -19,7 +19,7 @@ import { flypiEventBus } from "../../src/agent/bus.ts";
 import { startFlypiServer, type FlypiServerHandle } from "../../src/server/index.ts";
 import { ClientCommandSchema, SubagentAgentsRow, SubagentAgentsSnapshot } from "../../src/server/protocol.ts";
 import { readAgentTypes, type AgentTypeRow, type AgentTypesSnapshot } from "../../src/agent/subagent-agents.ts";
-import { commandTargets, refusal, resourceEntries, type ResourceEntry } from "../../src/server/resources-server.ts";
+import { commandTargets, refusal, resourceEntries, type CommandOf, type ResourceEntry } from "../../src/server/resources-server.ts";
 import type { ResourceName } from "../../src/shared/resources.ts";
 import { flypiPaths } from "../../src/agent/paths.ts";
 import { harness, toolTurn } from "../helpers/flypi-harness.ts";
@@ -749,4 +749,49 @@ describe("the subagents resource answers each conversation with its own fleet", 
 			h.cleanup();
 		}
 	}, 20_000);
+});
+
+/**
+ * The tenth resource (T46.6.1): one subagent's own transcript, the second read addressed to a conversation *and*
+ * to a row of it. The dispatcher's contract is what this pins — `RESOURCES` names the command and the field, and
+ * the read must hand the handler **both** halves of the address it was given. Losing `agentId` here would answer
+ * every click with the same child's transcript, and losing `conversationId` would answer with another
+ * conversation's; neither is a smaller read, both are a wrong one.
+ *
+ * Like `subagents`, the entry is optional in `deps`: the command-coverage test above builds this whole table with
+ * only `paths` and `reloadExtensions`, so a required reader would fail that test for a reason that looks nothing
+ * like this resource. It refuses behind the same `available` guard instead.
+ */
+describe("the subagentTranscript resource is optional in the table and takes the whole address", () => {
+	/** A throwaway root: `resourceEntries` only keeps the paths in its closures. */
+	const noTranscripts = () => resourceEntries({ paths: flypiPaths(mkdtempSync(join(tmpdir(), "flypi-notranscript-"))), reloadExtensions: async () => {} });
+
+	it("refuses to read a transcript in a process that wired no reader", () => {
+		const target = commandTargets(noTranscripts()).get("subagentTranscript");
+		expect(target, "`subagentTranscript` is not dispatched as a resource").toBeDefined();
+		expect(target!.direction).toBe("read");
+		expect(refusal(target!.impl, "read")).toMatch(/no subagent transcripts/);
+		expect(refusal(target!.impl, "write")).toMatch(/no subagent transcripts/);
+	});
+
+	it("answers with the transcript of the agent the command named, in the conversation it named", () => {
+		const asked: [string, string][] = [];
+		const entries = resourceEntries({
+			paths: flypiPaths(mkdtempSync(join(tmpdir(), "flypi-transcript-"))),
+			reloadExtensions: async () => {},
+			subagentTranscript: (conversationId, agentId) => {
+				asked.push([conversationId, agentId]);
+				return { ok: false as const, agentId, reason: "no-transcript" as const };
+			},
+		});
+		const target = commandTargets(entries).get("subagentTranscript")!;
+		// Typed as the real protocol command rather than the dispatcher's loose `ResourceCommand`, so the assertion
+		// below is about the shape the wire actually carries — and `tsc` refuses it if the command ever drops one of
+		// the two halves.
+		const asked2: CommandOf<"subagentTranscript"> = { type: "subagentTranscript", conversationId: "conv-a", agentId: "agent-2" };
+		expect(target.run(asked2)).toEqual({ ok: false, agentId: "agent-2", reason: "no-transcript" });
+		expect(asked).toEqual([["conv-a", "agent-2"]]);
+		// The guard's answer flips with the dep, which is what makes the refusal above a guard and not a stub.
+		expect(refusal(target.impl, "read")).toBeNull();
+	});
 });

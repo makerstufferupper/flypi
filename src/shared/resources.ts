@@ -1,5 +1,5 @@
 /**
- * The settings plane's resources: the nine snapshots the panels read and, except for `mcp` and
+ * The settings plane's resources: the ten snapshots the panels read and, except for `mcp` and
  * `scheduler`, write. One row per resource names the command that reads it, the command that writes
  * it, and the `ResultFrame` field carrying its snapshot — so the server dispatcher
  * (`src/server/index.ts`) and the client demux (`ui/lib/app-state.svelte.ts`) look up one table
@@ -28,9 +28,13 @@ export const RESOURCES = {
 	// The first resource read *per conversation*: its command carries a `conversationId`, so the snapshot is the
 	// asking conversation's fleet and not whatever another conversation spawned (src/server/session-registry.ts).
 	subagents: { read: "subagents", write: undefined, field: "subagents" },
+	// One subagent's own transcript (T46.6.1): the second read addressed to a conversation's *row*, so its command
+	// names the conversation and the agent. Its answer carries entries and never a filesystem path — the server
+	// resolves that pair to the file the row persisted, which is why the page has no path to send.
+	subagentTranscript: { read: "subagentTranscript", write: undefined, field: "subagentTranscript" },
 } as const satisfies ResourceTable;
 
-/** The nine resource names — the only list of them (tests/shared/resources.test.ts pins it to the protocol). */
+/** The ten resource names — the only list of them (tests/shared/resources.test.ts pins it to the protocol). */
 export type ResourceName = keyof typeof RESOURCES;
 
 /** Which resource speaks a command, read or write. Derived from the table, so it cannot lag behind it. */
