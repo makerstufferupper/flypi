@@ -28,7 +28,6 @@ import { dirname, join } from "node:path";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { isNewer, published } from "../daemon/update.ts";
 import { FlypiConfigError } from "./runtime.ts";
-import { patchSubagentWorkflowOptions } from "./subagent-patch.ts";
 import { assertFlypiOwned, type FlypiPaths } from "./paths.ts";
 
 /** How long the package answer stays good — the daemon's day, the same rhythm as flypi's own update check. */
@@ -418,11 +417,6 @@ export async function applyPackageEdits(paths: FlypiPaths, edits: PackageEdits):
 		decisions.push([source, true]);
 	}
 	for (const source of edits.update ?? []) await manager.update(source);
-	// An install or an update just replaced the extension's code, so the alias it is missing (src/agent/
-	// subagent-patch.ts) goes back in here rather than waiting for the next start — the daemon's idle
-	// installer reaches this same path. The status is not reported: `ensureSubagentDefaults` reports the
-	// patch at start, and a skip here degrades to the upstream behaviour until then.
-	patchSubagentWorkflowOptions(paths.agentDir);
 	// pi queues settings writes; the file has to be on disk before the snapshot re-reads it — and before the
 	// rewrite of it below, which is flypi's own read-modify-write of the same file.
 	await settings.flush();

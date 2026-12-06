@@ -20,7 +20,6 @@ import { dirname, join } from "node:path";
 import { SettingsManager, type PackageSource } from "@earendil-works/pi-coding-agent";
 import { FlypiConfigError } from "./runtime.ts";
 import { npmName, readDeclinedPackages } from "./packages.ts";
-import { patchSubagentWorkflowOptions } from "./subagent-patch.ts";
 import { assertFlypiOwned, memoryMcpUrl, type FlypiPaths } from "./paths.ts";
 
 /** pi's own rule for MCP server names (docs/mcp.md "Configuration rules"), which tools are named after. */
@@ -390,15 +389,9 @@ export async function ensureSubagentDefaults(paths: FlypiPaths): Promise<string[
 	const subagents = join(paths.agentDir, "subagents.json");
 	const ceilings = !existsSync(subagents);
 	if (ceilings) writeJson(subagents, SUBAGENT_CEILINGS);
-	// The alias the installed extension is missing (src/agent/subagent-patch.ts): applied here because this
-	// runs on every start, so a root installed before the patch existed, or updated past it, gets it back.
-	// Only a real patch is reported; the other statuses are silence by design — "not installed" has nothing
-	// to patch, and "anchor moved" degrades to the upstream error, which lists the right option names.
-	const patch = patchSubagentWorkflowOptions(paths.agentDir);
 	return [
 		...(declare || gate ? [paths.settingsPath] : []),
 		...(ceilings ? [subagents] : []),
-		...(patch.status === "patched" ? [patch.file] : []),
 	];
 }
 
