@@ -210,7 +210,6 @@ describe("the daemon", () => {
 			expect(JSON.parse(readFileSync(paths.settingsPath, "utf8"))).toEqual({
 				packages: [],
 				flypi: { packagesDeclined: DEFAULT_PACKAGES },
-				permissions: { askBeforeUse: ["Agent", "SubagentWorkflow", "steer_subagent", "get_subagent_result"] },
 			});
 			expect(JSON.parse(readFileSync(ceilingsPath, "utf8"))).toEqual({ maxConcurrent: 4, maxConcurrentForeground: 5, maxConcurrentNested: 4, worktreeIsolation: false });
 			expect(logged.join("\n")).toMatch(/flypi: wrote .*subagents\.json — the subagent defaults/);

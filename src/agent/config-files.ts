@@ -29,13 +29,12 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const DEFAULT_PACKAGES = ["npm:@tintinweb/pi-subagents"];
 
 /**
- * The tools the declared package registers — its own `SUBAGENT_TOOL_NAMES`
- * (`@tintinweb/pi-subagents/src/agent-runner.ts:45-50`), copied rather than imported because it is a third
- * party's module and flypi has to start with that package absent.
- *
- * Being on this list means a call is **refused**, with a reason naming the file and the key: the gate blocks
- * the tool call and tells the model what to ask for (`src/agent/permission-gate.ts:22,26-30`). There is no
- * dialog for anybody to answer.
+ * The four subagent tool names flypi used to seed into `permissions.askBeforeUse` on every root — which
+ * meant the first `Agent` or `SubagentWorkflow` call a new install made was refused until the operator
+ * edited the file. The tools are allowed by default now; the list survives as the exact shape of that old
+ * seed, so `ensureSubagentDefaults` can recognise a root still holding it and take it back out. Copied
+ * rather than imported from the extension's `SUBAGENT_TOOL_NAMES` because flypi has to start with that
+ * package absent.
  */
 const SUBAGENT_ASK_BEFORE_USE = ["Agent", "SubagentWorkflow", "steer_subagent", "get_subagent_result"];
 
@@ -297,8 +296,8 @@ export function ensureAgentConfig(paths: FlypiPaths): string[] {
 }
 
 /**
- * The subagent defaults, into a root that predates them: the declared package, the four gated names and the
- * extension's ceilings.
+ * The subagent defaults, into a root that predates them: the declared package and the extension's ceilings —
+ * plus the removal of the ask-before-use seed flypi no longer writes.
  *
  * **The default package is added to whatever the root already lists.** T46.2.2 wrote it only where the
  * `packages` key was absent, which left out every root that ever used the packages panel — the dev container's
@@ -317,14 +316,21 @@ export function ensureAgentConfig(paths: FlypiPaths): string[] {
  * `persistScopedSettings` re-reads the file and rewrites only the field it was asked to set
  * (`@earendil-works/pi-coding-agent/dist/core/settings-manager.js:449-470`).
  *
- * The other two defaults are written **only when their own key is absent**, and that guard has not moved: a
- * `permissions.askBeforeUse` list somebody edited is theirs — an empty one is "ask me about nothing", and
- * filling it would put four tools back behind a refusal the file had just cleared. An existing
- * `subagents.json` is left alone, parseable or not, like every other file here.
+ * **The subagent tools are allowed by default.** flypi used to seed `permissions.askBeforeUse` with the four
+ * subagent tool names, which made the first `Agent` or `SubagentWorkflow` call a new root asked for a refusal
+ * until the operator edited the file. It seeds no list now, and the gate (`src/agent/permission-gate.ts`)
+ * reads an absent key as "ask about nothing". A root still holding the list flypi itself seeded — exactly
+ * those four names, in any order — gets it taken back out on the next start, because that list is flypi's
+ * writing and not the operator's; a list that differs from it in any way is the operator's and is left
+ * alone. The limit, stated: a hand-written list identical to the old seed is indistinguishable from the seed
+ * and goes too, the same way a hand-edit that dropped a package records no decline.
+ *
+ * The ceilings are written **only when their own key is absent**: an existing `subagents.json` is left
+ * alone, parseable or not, like every other file here.
  *
  * A `packages` key that is **not a list** is left alone as well: `"packages": "npm:foo"` is a line flypi cannot
  * read, and appending the defaults to `list(...)`'s answer for it would write an empty list over it. So a
- * non-array declares nothing and gets no `packages` written (the other two defaults still land) — the same
+ * non-array declares nothing and gets no `packages` written (the ceilings still land) — the same
  * refusal a `settings.json` that will not parse gets.
  *
  * `packages` is written through pi's `SettingsManager`, because pi owns this file — `applyPackageEdits`
@@ -354,8 +360,8 @@ export async function ensureSubagentDefaults(paths: FlypiPaths): Promise<string[
 	const file = readForWrite(paths.settingsPath);
 	// A `packages` value that is not a list is a line flypi cannot read, and appending the defaults would write
 	// `list(...)`'s answer for it — an empty list — over the operator's own value. So nothing is declared and no
-	// `packages` is written at all, the refusal style of a file that will not parse, while the other two
-	// defaults still land.
+	// `packages` is written at all, the refusal style of a file that will not parse, while the ceilings
+	// still land.
 	const unreadable = "packages" in file && !Array.isArray(file.packages);
 	// Which of the defaults this root does not already declare, in the order `DEFAULT_PACKAGES` declares them,
 	// minus the ones the settings panel removed. An absent key and an empty list both gain all of them: what
@@ -368,29 +374,36 @@ export async function ensureSubagentDefaults(paths: FlypiPaths): Promise<string[
 			!declined.some((held) => samePackage(held, source)),
 	);
 	const declare = missing.length > 0;
-	const gate = !("askBeforeUse" in objects(file.permissions));
 	if (declare) {
 		const settings = SettingsManager.create(paths.root, paths.agentDir);
 		// The operator's own entries first, verbatim, then what flypi adds: appending is the whole edit.
 		settings.setPackages([...existing, ...missing]);
 		await settings.flush();
+		// pi writes the file with its own mode; flypi's agent-dir files are owner-only, so the write above gets
+		// the mode every other writer here enforces.
+		chmodSync(paths.settingsPath, 0o600);
 	}
-	if (gate) {
-		// Re-read: the flush above may have just rewritten the file, and `permissions` is written field by field
-		// so a sibling the operator put in that block stays.
-		const current = readForWrite(paths.settingsPath);
+	// Un-seed: flypi used to write the four subagent tool names into `permissions.askBeforeUse`, which refused
+	// the first workflow a new root asked for. The tools are allowed by default now, so a root still holding
+	// exactly that list — flypi's own writing, in any order — gets it back out. A list that differs in any way
+	// is the operator's and stays. Re-read after the flush above: that rewrite may have just replaced the file,
+	// and the key is removed field by field so a sibling the operator put in the `permissions` block stays.
+	const current = readForWrite(paths.settingsPath);
+	const gated = list(objects(current.permissions).askBeforeUse);
+	const unseed = gated.length === SUBAGENT_ASK_BEFORE_USE.length && SUBAGENT_ASK_BEFORE_USE.every((name) => gated.includes(name));
+	if (unseed) {
 		const permissions = objects(current.permissions);
-		// Field by field, the way the `Authorization` header is written in `applyConfigEdits`: a `permissions`
-		// block that holds something else keeps it.
-		assign(permissions, "askBeforeUse", SUBAGENT_ASK_BEFORE_USE);
-		current.permissions = permissions;
+		delete permissions.askBeforeUse;
+		// The block goes too when the seeded list was all it held; a sibling the operator put in stays.
+		if (Object.keys(permissions).length === 0) delete current.permissions;
+		else current.permissions = permissions;
 		writeJson(paths.settingsPath, current);
 	}
 	const subagents = join(paths.agentDir, "subagents.json");
 	const ceilings = !existsSync(subagents);
 	if (ceilings) writeJson(subagents, SUBAGENT_CEILINGS);
 	return [
-		...(declare || gate ? [paths.settingsPath] : []),
+		...(declare || unseed ? [paths.settingsPath] : []),
 		...(ceilings ? [subagents] : []),
 	];
 }

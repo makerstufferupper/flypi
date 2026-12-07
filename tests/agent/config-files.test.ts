@@ -406,7 +406,7 @@ describe("config files: the subagent defaults a root gets once", () => {
 			defaultProvider: "ollama",
 			defaultModel: "llama3",
 			packages: DEFAULT_PACKAGES,
-			permissions: { deny: ["write"], askBeforeUse: GATED },
+			permissions: { deny: ["write"] },
 			updates: { autoExtensions: false },
 		});
 		expect(readConfig(h.paths).defaults).toEqual({ provider: "ollama", model: "llama3" });
@@ -431,7 +431,6 @@ describe("config files: the subagent defaults a root gets once", () => {
 			packages: ["npm:pi-ponytail", ...DEFAULT_PACKAGES],
 			defaultProvider: "x",
 			defaultModel: "y",
-			permissions: { askBeforeUse: GATED },
 			updates: { autoExtensions: false },
 		});
 		expect(statSync(h.paths.settingsPath).mode & 0o777).toBe(0o600);
@@ -451,7 +450,6 @@ describe("config files: the subagent defaults a root gets once", () => {
 			packages: DEFAULT_PACKAGES,
 			defaultProvider: "x",
 			defaultModel: "y",
-			permissions: { askBeforeUse: GATED },
 		});
 	});
 
@@ -486,12 +484,12 @@ describe("config files: the subagent defaults a root gets once", () => {
 		// refused: it writes no `packages`, and the other two defaults still land.
 		const h = agentRoot({ settings: { packages: "npm:foo", defaultProvider: "x" } });
 
-		expect(await ensureSubagentDefaults(h.paths)).toEqual([h.paths.settingsPath, subagentsOf(h.paths)]);
+		expect(await ensureSubagentDefaults(h.paths)).toEqual([subagentsOf(h.paths)]);
 
-		expect(h.read("settingsPath")).toEqual({ packages: "npm:foo", defaultProvider: "x", permissions: { askBeforeUse: GATED } });
+		expect(h.read("settingsPath")).toEqual({ packages: "npm:foo", defaultProvider: "x" });
 		// Byte for byte, the operator's own line, with nothing appended to it.
 		expect(readFileSync(h.paths.settingsPath, "utf8")).toContain('"packages": "npm:foo"');
-		// And the defaults that could be written were: the gate's key above, and the extension's ceilings here.
+		// And the default that could be written was the extension's ceilings here.
 		expect(JSON.parse(readFileSync(subagentsOf(h.paths), "utf8"))).toEqual({ maxConcurrent: 4, maxConcurrentForeground: 5, maxConcurrentNested: 4, worktreeIsolation: false });
 
 		// A later start still refuses: no list, nothing to add to, so the line survives every restart.
@@ -508,7 +506,7 @@ describe("config files: the subagent defaults a root gets once", () => {
 		const h = agentRoot({ settings: { packages: [] } });
 		recordPackageDecline(h.paths, pinned, true);
 
-		expect(await ensureSubagentDefaults(h.paths)).toEqual([h.paths.settingsPath, subagentsOf(h.paths)]);
+		expect(await ensureSubagentDefaults(h.paths)).toEqual([subagentsOf(h.paths)]);
 
 		expect(h.read("settingsPath").packages).toEqual([]);
 		expect(readDeclinedPackages(h.paths)).toEqual([pinned]);
@@ -547,12 +545,36 @@ describe("config files: the subagent defaults a root gets once", () => {
 
 		expect(await ensureSubagentDefaults(h.paths)).toEqual([h.paths.settingsPath, subagentsOf(h.paths)]);
 
-		// The key that is absent is seeded; the one the operator wrote is not.
+		// Nothing is seeded and nothing is touched: the subagent tools are allowed by default, and a list that
+		// differs from the old seed in any way is the operator's.
 		expect(h.read("settingsPath")).toEqual({
 			defaultProvider: "x",
 			packages: DEFAULT_PACKAGES,
 			permissions: { askBeforeUse: ["bash"] },
 		});
+	});
+
+	it("takes back out the ask-before-use list flypi itself seeded, and only that list", async () => {
+		// The seed refused the first workflow a new root asked for; the tools are allowed by default now, so a
+		// root still holding exactly the four names — in any order — loses the key, and a list that differs in
+		// any way is the operator's and stays.
+		const seeded = agentRoot({ settings: { packages: DEFAULT_PACKAGES, permissions: { askBeforeUse: GATED } } });
+		const reordered = agentRoot({ settings: { packages: DEFAULT_PACKAGES, permissions: { askBeforeUse: [...GATED].reverse() } } });
+		const edited = agentRoot({ settings: { packages: DEFAULT_PACKAGES, permissions: { askBeforeUse: [...GATED, "bash"] } } });
+
+		expect(await ensureSubagentDefaults(seeded.paths)).toEqual([seeded.paths.settingsPath, subagentsOf(seeded.paths)]);
+		expect(seeded.read("settingsPath")).toEqual({ packages: DEFAULT_PACKAGES });
+
+		expect(await ensureSubagentDefaults(reordered.paths)).toEqual([reordered.paths.settingsPath, subagentsOf(reordered.paths)]);
+		expect(reordered.read("settingsPath")).toEqual({ packages: DEFAULT_PACKAGES });
+
+		// The superset is the operator's: nothing is declared (the list is already there) and nothing is taken
+		// out, so only the ceilings' file is written.
+		expect(await ensureSubagentDefaults(edited.paths)).toEqual([subagentsOf(edited.paths)]);
+		expect(edited.read("settingsPath").permissions).toEqual({ askBeforeUse: [...GATED, "bash"] });
+
+		// The next start has nothing to declare and nothing to take out, and says so by returning nothing.
+		expect(await ensureSubagentDefaults(seeded.paths)).toEqual([]);
 	});
 
 	it("leaves an empty askBeforeUse list alone as well: it is how the file says ask me about nothing", async () => {
@@ -626,18 +648,21 @@ describe("config files: the subagent defaults a root gets once", () => {
 		expect(readFileSync(h.paths.settingsPath, "utf8")).toBe("{ nope");
 	});
 
-	it("seeds the key the permission gate actually reads", async () => {
-		// The rows above say what was written; this says it lands where a live session looks. The gate is an
-		// extension handler, so only a session can prove that, and it needs an `Agent` tool that exists — hence
-		// the fixture registers one. Whether the package this root declares installed too is the environment's
-		// business (on this machine npm refuses it, and the session degrades over it per src/agent/runtime.ts), and
-		// the row does not move with it: two registrations of one tool name collapse to one tool in pi, measured
-		// with a local package that registers `Agent` beside this fixture, and the gate refuses by name before
-		// either one runs — both markers unwritten, the refusal text the same in either world.
+	it("the gate refuses a call the operator gated by name", async () => {
+		// flypi seeds no ask-before-use list — the tools are allowed by default — so the list this session runs
+		// against is one the operator wrote. The rows above say what was written; this says the gate reads the
+		// same key a live session looks at. The gate is an extension handler, so only a session can prove that,
+		// and it needs an `Agent` tool that exists — hence the fixture registers one. Whether the package this
+		// root declares installed too is the environment's business (on this machine npm refuses it, and the
+		// session degrades over it per src/agent/runtime.ts), and the row does not move with it: two registrations
+		// of one tool name collapse to one tool in pi, measured with a local package that registers `Agent` beside
+		// this fixture, and the gate refuses by name before either one runs — both markers unwritten, the refusal
+		// text the same in either world.
 		const root = createTempFlypiRoot();
 		const paths = flypiPaths(root);
 		rmSync(paths.settingsPath, { force: true });
 		ensureAgentConfig(paths);
+		writeFileSync(paths.settingsPath, JSON.stringify({ permissions: { askBeforeUse: ["Agent"] } }, null, 2));
 		expect(await ensureSubagentDefaults(paths)).toEqual([paths.settingsPath, subagentsOf(paths)]);
 
 		const marker = join(root, "spawned-by-agent.txt");

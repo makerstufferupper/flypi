@@ -144,7 +144,7 @@ export async function startFlypiDaemon(options: DaemonOptions): Promise<DaemonHa
 		// `map`/`join` rather than a conditional: a root with nothing declined gets the plain sentence, and one
 		// that has a decline names each source the operator took out through the panel (T51).
 		const declined = readDeclinedPackages(paths).map((source) => `; ${source} stays out, removed in the Settings tab`).join("");
-		log(`flypi: wrote ${seeded.join(" and ")} — the subagent defaults: the declared packages, the ask-before-use list and the ceilings, added to what this root already has and editable in those files${declined}`);
+		log(`flypi: wrote ${seeded.join(" and ")} — the subagent defaults: the declared packages and the ceilings, the ask-before-use seed taken back out where this root still held it, editable in those files${declined}`);
 	}
 
 	const endpoint = memoryEndpoint(paths);

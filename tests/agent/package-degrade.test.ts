@@ -319,9 +319,9 @@ describe("the default flypi ships", () => {
 		const stub = await createStubModel();
 		const { session } = await createFlypiSession({ root, modelRuntime: stub.modelRuntime, model: stub.model });
 		try {
-			// The tool the default package provides is in the conversation — the seeded `askBeforeUse` gate
-			// refuses a call, it does not hide the tool — and the package reads declared-and-installed with
-			// nothing said against it, so the degrade path never ran.
+			// The tool the default package provides is in the conversation and nothing refuses a call to it —
+			// flypi seeds no ask-before-use list, so the gate starts empty — and the package reads
+			// declared-and-installed with nothing said against it, so the degrade path never ran.
 			expect(await activeToolNames(session, ["Agent"])).toContain("Agent");
 			expect(readPackages(paths).packages[0]).toMatchObject({ source: DEFAULT_PACKAGES[0], installed: true, version: "0.26.1" });
 			expect(readPackages(paths).errors).toEqual([]);
