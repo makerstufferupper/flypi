@@ -146,13 +146,24 @@ describe("the sidebar fleet tree", () => {
 		expect(older()?.textContent).toBe("show older · 1 more");
 	});
 
-	it("reveals the sixth node when 'show older' is pressed, and the button goes", async () => {
-		mount([1, 2, 3, 4, 5, 6].map((n) => agent(`a${n}`)));
+	// Eleven nodes are the walk-back's proof: a one-shot "show all" (`shown = nodes.length`) would reveal all
+	// eleven on the first press, so the intermediate state — ten shown, one still owed — is what pins decision 4.
+	it("walks the window back five at a time, recomputing 'show older' each press", async () => {
+		mount([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((n) => agent(`a${n}`)));
+		expect(rows()).toHaveLength(SIDEBAR_FLEET_LIMIT);
+		expect(older()?.textContent).toBe("show older · 6 more");
+
 		fireEvent.click(older()!);
 		await tick();
-		expect(rows()).toHaveLength(6);
+		// First press: ten rows, and the button is still there owing exactly one more — not "show all".
+		expect(rows()).toHaveLength(10);
+		expect(older()?.textContent).toBe("show older · 1 more");
+
+		fireEvent.click(older()!);
+		await tick();
+		expect(rows()).toHaveLength(11);
 		expect(li("a1")).toBeTruthy();
-		// The window walked back, not a one-shot "show all": nothing older remains, so nothing to press.
+		// Nothing older remains, so nothing to press.
 		expect(older()).toBeNull();
 	});
 
