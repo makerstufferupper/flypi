@@ -6,8 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadTreeOpen, saveTreeOpen } from "./panels.ts";
 
 afterEach(() => {
+	vi.unstubAllGlobals();
 	localStorage.clear();
-	vi.restoreAllMocks();
 });
 
 describe("tree open preference", () => {
@@ -30,14 +30,23 @@ describe("tree open preference", () => {
 		expect(loadTreeOpen()).toBe(true);
 	});
 
-	it("a throwing localStorage (private mode) does not throw", () => {
-		vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-			throw new Error("private mode");
-		});
-		vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-			throw new Error("private mode");
+	it("a throwing getItem (private mode) falls back to open", () => {
+		vi.stubGlobal("localStorage", {
+			getItem: () => {
+				throw new Error("private mode");
+			},
+			setItem: () => {},
 		});
 		expect(loadTreeOpen()).toBe(true);
+	});
+
+	it("a throwing setItem (private mode) does not throw", () => {
+		vi.stubGlobal("localStorage", {
+			getItem: () => null,
+			setItem: () => {
+				throw new Error("private mode");
+			},
+		});
 		expect(() => saveTreeOpen(false)).not.toThrow();
 	});
 });
