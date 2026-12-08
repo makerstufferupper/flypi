@@ -441,15 +441,6 @@ describe("fleetNodeKey", () => {
 });
 
 /**
- * The price line of one transcript entry (T46.6.5): the row's `priced()` rule and no other.
- *
- * The row above an open transcript prints no `$` for a zero (T46.5.5) while the entry under it printed
- * `$0.0000` (live L4), so the detail contradicted its own row one line apart. The two arms here are a price —
- * byte for byte what `formatUsage` says, which is the assertion that keeps the two from drifting — and no price,
- * the token segments with nothing dangling after them. `formatUsage` itself is **not** changed: a conversation
- * message that says `$0.0000` is that view's own decision.
- */
-/**
  * The sidebar treeview (T52.1): the newest-first, capped window over what `fleetGroups` returned, and the two
  * strings a sidebar row carries. `fleetGroups` hands the list oldest-first, so "the latest five" is the tail
  * read from the other end — no new ordering rule, just the existing one reversed (T52 plan decision 4).
@@ -462,9 +453,12 @@ describe("sidebarTree", () => {
 	});
 
 	it("is newest-first: the reversal of fleetGroups' oldest-first order", () => {
-		const { nodes, older } = sidebarTree([agent("a"), agent("b"), agent("c")], SIDEBAR_FLEET_LIMIT);
+		const input = [agent("a"), agent("b"), agent("c")];
+		const { nodes, older } = sidebarTree(input, SIDEBAR_FLEET_LIMIT);
 		expect(labels(nodes)).toEqual(["c", "b", "a"]);
 		expect(older).toBe(0);
+		// The caller's array must survive untouched: sidebarTree reverses a copy, not the input in place.
+		expect(labels(input)).toEqual(["a", "b", "c"]);
 	});
 
 	it("takes the limit from the front and counts the dropped tail as older", () => {
@@ -520,6 +514,15 @@ describe("olderLine", () => {
 	});
 });
 
+/**
+ * The price line of one transcript entry (T46.6.5): the row's `priced()` rule and no other.
+ *
+ * The row above an open transcript prints no `$` for a zero (T46.5.5) while the entry under it printed
+ * `$0.0000` (live L4), so the detail contradicted its own row one line apart. The two arms here are a price —
+ * byte for byte what `formatUsage` says, which is the assertion that keeps the two from drifting — and no price,
+ * the token segments with nothing dangling after them. `formatUsage` itself is **not** changed: a conversation
+ * message that says `$0.0000` is that view's own decision.
+ */
 describe("transcriptUsageText", () => {
 	const usage = (over: Partial<RenderedUsage> = {}): RenderedUsage => ({
 		input: 1200,
