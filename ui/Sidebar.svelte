@@ -259,17 +259,6 @@
 							else if (event.key === "Escape") (event.currentTarget as HTMLInputElement).value = sessionHint(session);
 						}}
 					/>
-					<!-- The conversation's own subagents, under the row it belongs to (T52.4). Gated the way
-						the activity panel gates its fleet block: nothing when the extension does not answer
-						for this conversation (decision 6), and SidebarFleet renders nothing for an empty
-						tree. What actually keeps one conversation's state out of the next is the conditional
-						gate itself: the component is destroyed when its session goes inactive, so the "show
-						older" window resets per conversation (pinned by the app.test.ts carry-over test). The
-						key is belt-and-braces for a future restructure that could let Svelte reuse the
-						instance; collapse is a global preference and never rode along. -->
-					{#if app.fleet?.availability === "available"}
-						<SidebarFleet key={session.path} nodes={tree} />
-					{/if}
 				{:else}
 					<!-- Picking a conversation is the other way back to the chat: the settings view has no
 						 conversation of its own, so opening one means leaving it. -->
@@ -284,6 +273,17 @@
 				>
 					<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l.8 12.5h9.4L17.5 7M10.2 10.5v6m3.6-6v6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
 				</button>
+				<!-- The conversation's own subagents, under the row it belongs to (T52.4). Gated the way
+					the activity panel gates its fleet block: nothing when the extension does not answer
+					for this conversation (decision 6), and SidebarFleet renders nothing for an empty
+					tree. What actually keeps one conversation's state out of the next is the conditional
+					gate itself: the component is destroyed when its session goes inactive, so the "show
+					older" window resets per conversation (pinned by the app.test.ts carry-over test). The
+					key is belt-and-braces for a future restructure that could let Svelte reuse the
+					instance; collapse is a global preference and never rode along. -->
+				{#if session.path === app.sessionPath && app.fleet?.availability === "available"}
+					<SidebarFleet key={session.path} nodes={tree} />
+				{/if}
 			</li>
 		{/each}
 	</ul>
