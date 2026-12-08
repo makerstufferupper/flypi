@@ -4,6 +4,8 @@
 	import { currentTheme, setTheme, type Theme } from "./lib/theme.ts";
 	import { notificationState, notificationsSupported, notifyTurnDone, requestNotifications, setWantsNotifications, wantsNotifications, type NotificationState } from "./lib/notify.ts";
 	import { sessionHint, sessionTitle } from "./lib/sessions.ts";
+	import { fleetGroups } from "./lib/fleet-view.ts";
+	import SidebarFleet from "./SidebarFleet.svelte";
 
 	let {
 		app,
@@ -44,6 +46,10 @@
 	const running = $derived(new Set(app.sessions.filter((session) => app.isRunning(session.path)).map((session) => session.path)));
 	/** Sessions that finished a turn after you last looked at them: the row is bold until opened again. */
 	const unread = $derived(new Set(app.sessions.filter((session) => app.isUnread(session.path)).map((session) => session.path)));
+
+	// The fleet of the conversation on screen, grouped by the same `fleetGroups` the activity panel renders
+	// through (T52 plan decision 3), so the two lists cannot disagree about order, nesting or membership.
+	const tree = $derived(fleetGroups(app.fleet));
 
 	// Desktop notifications (ui/lib/notify.ts). The browser's permission can only be asked for from a
 	// gesture, so this button is the one place that asks; the preference is the page's own, like the theme.
@@ -253,6 +259,14 @@
 							else if (event.key === "Escape") (event.currentTarget as HTMLInputElement).value = sessionHint(session);
 						}}
 					/>
+					<!-- The conversation's own subagents, under the row it belongs to (T52.4). Gated the way
+						the activity panel gates its fleet block: nothing when the extension does not answer
+						for this conversation (decision 6), and SidebarFleet renders nothing for an empty
+						tree. Keyed on the path: the <li> is moved, not rebuilt, and without the key one
+						conversation's "show older" window and collapse ride into the next. -->
+					{#if app.fleet?.availability === "available"}
+						<SidebarFleet key={session.path} nodes={tree} />
+					{/if}
 				{:else}
 					<!-- Picking a conversation is the other way back to the chat: the settings view has no
 						 conversation of its own, so opening one means leaving it. -->

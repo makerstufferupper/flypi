@@ -11,7 +11,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import { tick } from "svelte";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import App from "./App.svelte";
-import type { ClientCommand, ConfigSnapshot, DebugInfo, ServerFrame } from "../src/server/protocol.ts";
+import type { ClientCommand, ConfigSnapshot, DebugInfo, FleetRow, ServerFrame } from "../src/server/protocol.ts";
 import { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES } from "../src/shared/attachments.ts";
 import { parsePath } from "../src/shared/views.ts";
 import type { Transport } from "./lib/client.ts";
@@ -85,6 +85,11 @@ function submit(selector: string) {
 	fireEvent.submit(document.querySelector(selector) as Element);
 }
 
+/** Wire rows for a `subagents` push frame, keyed by agent id — six at a time, exactly as the server sends them. */
+function fleetAgents(...ids: string[]): Record<string, FleetRow> {
+	return Object.fromEntries(ids.map((id) => [id, { id, type: "general-purpose", description: "", status: "running", depth: 1 }]));
+}
+
 /**
  * Click the sidebar row for a session the page already holds. Its path is what rows are keyed by, and the
  * row's label is whatever the session was called — so the path is what the lookup uses.
@@ -118,6 +123,7 @@ afterEach(() => {
 	localStorage.removeItem("flypi.activityWidth");
 	localStorage.removeItem("flypi.lastAnswers");
 	localStorage.removeItem("flypi.notifications");
+	localStorage.removeItem("flypi.treeOpen");
 	history.replaceState(null, "", "/");
 });
 
@@ -489,7 +495,7 @@ describe("the conversation the page is on", () => {
 			],
 		});
 		await tick();
-		const rows = [...document.querySelectorAll(".sessions li")];
+		const rows = [...document.querySelectorAll(".sessions > li")];
 		expect(rows[0]?.querySelector(".run-dot")).toBeTruthy();
 		expect(rows[1]?.querySelector(".run-dot")).toBeNull();
 
@@ -904,7 +910,7 @@ describe("the sidebar", () => {
 			{ path: "/tmp/b.jsonl", name: "b.jsonl", modified: at, messageCount: 1, firstMessage: "", running: false },
 		];
 		const rowFor = (name: string) =>
-			[...document.querySelectorAll(".sessions li")].find(
+			[...document.querySelectorAll(".sessions > li")].find(
 				(item) => (item.textContent ?? "").includes(name) || (item.querySelector("input.name") as HTMLInputElement | null)?.value === name,
 			);
 
@@ -1128,6 +1134,97 @@ describe("the sidebar", () => {
 		// The "turn"/"total" lines were removed from the chat: the numbers stay with the answer they
 		// describe, and the aggregates live in the debug panel (see the prompt-cache tests below).
 		expect(document.querySelector(".sidebar [data-role=usage], [data-role=usage-total]")).toBeNull();
+	});
+
+	// The tree under the active row (T52.4): the sidebar renders the conversation on screen's fleet inside
+	// that session's own <li> — the row is keyed by path, so the tree rides its conversation, not the list.
+	it("renders the fleet tree under the active session's own row, and no sibling's", async () => {
+		const transport = await mount();
+		await bind(transport);
+		const at = "2026-01-01T00:00:00.000Z";
+		transport.emit({
+			type: "result",
+			requestId: "r2",
+			sessions: [
+				{ path: "/tmp/s.jsonl", name: "This one", modified: at, messageCount: 2, firstMessage: "" },
+				{ path: "/tmp/a.jsonl", name: "Fix the sort", modified: at, messageCount: 4, firstMessage: "fix the sort" },
+			],
+		});
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: fleetAgents("a1") });
+		await tick();
+		const active = document.querySelector(".sessions input.name.current")!.closest("li")!;
+		expect(active.querySelector("[data-role='sidebar-fleet']")).toBeTruthy();
+		// Not under a sibling row: the tree belongs to the conversation on screen, and only that row grows it.
+		for (const li of document.querySelectorAll(".sessions > li")) {
+			if (li !== active) expect(li.querySelector("[data-role='sidebar-fleet']")).toBeNull();
+		}
+	});
+
+	// Decision 6: a sidebar that grows a paragraph to say "nothing" is the opposite of a glanceable index —
+	// when the extension does not answer for the conversation, the sidebar is unchanged.
+	it("renders no tree at all when the extension does not answer for the conversation", async () => {
+		const transport = await mount();
+		await bind(transport);
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "unavailable", agents: fleetAgents("a1") });
+		await tick();
+		expect(document.querySelector("[data-role='sidebar-fleet']")).toBeNull();
+		expect(document.querySelector("ul.agents")).toBeNull();
+	});
+
+	// The tree is the conversation's: switching away takes it off the screen, because the fleet belongs to
+	// the chat that was on screen and the next chat has no fleet until its own frame lands.
+	it("takes the tree off the screen when the session switches", async () => {
+		const transport = await mount();
+		await bind(transport);
+		const at = "2026-01-01T00:00:00.000Z";
+		transport.emit({
+			type: "result",
+			requestId: "r2",
+			sessions: [
+				{ path: "/tmp/s.jsonl", name: "This one", modified: at, messageCount: 2, firstMessage: "" },
+				{ path: "/tmp/a.jsonl", name: "Fix the sort", modified: at, messageCount: 4, firstMessage: "fix the sort" },
+			],
+		});
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: fleetAgents("a1") });
+		await tick();
+		expect(document.querySelector("[data-role='sidebar-fleet']")).toBeTruthy();
+
+		transport.emit({ type: "result", requestId: "r7", conversationId: "c2", sessionPath: "/tmp/a.jsonl" });
+		await tick();
+		expect(document.querySelector("[data-role='sidebar-fleet']")).toBeNull();
+	});
+
+	// Two pieces of state must not outlive their conversation (the "show older" window, the collapse): the
+	// component is keyed by session path, so the next conversation's tree starts at its default — a pressed
+	// button here does not ride into the conversation there.
+	it("does not carry a pressed 'show older' into the next conversation's tree", async () => {
+		const transport = await mount();
+		await bind(transport);
+		const at = "2026-01-01T00:00:00.000Z";
+		transport.emit({
+			type: "result",
+			requestId: "r2",
+			sessions: [
+				{ path: "/tmp/s.jsonl", name: "This one", modified: at, messageCount: 2, firstMessage: "" },
+				{ path: "/tmp/a.jsonl", name: "Fix the sort", modified: at, messageCount: 4, firstMessage: "fix the sort" },
+			],
+		});
+		const six = fleetAgents("a1", "a2", "a3", "a4", "a5", "a6");
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: six });
+		await tick();
+		const older = () => document.querySelector<HTMLButtonElement>("[data-role='show-older']");
+		expect(older()?.textContent).toBe("show older · 1 more");
+		fireEvent.click(older()!);
+		await tick();
+		expect(older()).toBeNull(); // all six shown, nothing older owed
+
+		// The next conversation gets its own tree, at its own default window — not the one that was pressed.
+		transport.emit({ type: "result", requestId: "r7", conversationId: "c2", sessionPath: "/tmp/a.jsonl" });
+		await tick();
+		transport.emit({ type: "subagents", conversationId: "c2", availability: "available", agents: six });
+		await tick();
+		expect(document.querySelectorAll("[data-role='sidebar-fleet'] [data-agent]")).toHaveLength(5);
+		expect(older()?.textContent).toBe("show older · 1 more");
 	});
 });
 
