@@ -54,3 +54,20 @@ export function saveSheet(open: boolean): void {
 		// Private mode: the sheet lasts as long as the tab, which is fine.
 	}
 }
+
+/** Whether the sidebar treeview was left open on the last visit; open is the default. */
+export function loadTreeOpen(): boolean {
+	try {
+		return localStorage.getItem("flypi.treeOpen") !== "0";
+	} catch {
+		return true;
+	}
+}
+
+export function saveTreeOpen(open: boolean): void {
+	try {
+		localStorage.setItem("flypi.treeOpen", open ? "1" : "0");
+	} catch {
+		// Private mode: the choice lasts as long as the tab, which is fine.
+	}
+}
