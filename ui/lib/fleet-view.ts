@@ -247,6 +247,32 @@ export function fleetNodeKey(node: FleetNode): string {
 }
 
 /**
+ * The sidebar treeview (T52.1): the newest-first, capped window over what `fleetGroups` returned.
+ * `fleetGroups` hands its nodes oldest-first, so "the latest" is the tail read from the other end — no new
+ * ordering rule, just the existing one reversed (T52 plan decision 4). The cap counts **top-level nodes
+ * only**; a shown node brings ALL its children, because cutting a child from its parent is the one thing
+ * `fleetGroups` went to some trouble to prevent.
+ */
+export const SIDEBAR_FLEET_LIMIT = 5;
+
+/** Newest first, capped, with the dropped top-level nodes counted as `older`. */
+export function sidebarTree(nodes: FleetNode[], limit: number): { nodes: FleetNode[]; older: number } {
+	const reversed = [...nodes].reverse();
+	return { nodes: reversed.slice(0, limit), older: Math.max(0, reversed.length - limit) };
+}
+
+/** One sidebar row: the two segments that fit 11 rem — the label, and the whole detail line as a tooltip. */
+export function sidebarRowText(row: FleetRow): { label: string; hint: string } {
+	const text = fleetRowText(row);
+	return { label: text.title, hint: text.meta };
+}
+
+/** The "show older" button's words; the caller hides it entirely when `older === 0`. */
+export function olderLine(older: number): string {
+	return `show older · ${older} more`;
+}
+
+/**
  * The three strings one row shows: its name, the facts worth one line, and — when the host can neither reach
  * this agent nor read a transcript of it — why. Every segment is there only when the row actually carries it,
  * so a row from a route that reports nothing says `running` and nothing else.

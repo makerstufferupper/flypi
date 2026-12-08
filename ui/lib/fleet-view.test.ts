@@ -20,6 +20,10 @@ import {
 	transcriptLine,
 	transcriptUsageText,
 	workflowLine,
+	sidebarRowText,
+	sidebarTree,
+	olderLine,
+	SIDEBAR_FLEET_LIMIT,
 	type FleetNode,
 	type FleetTranscriptRead,
 } from "./fleet-view.ts";
@@ -445,6 +449,77 @@ describe("fleetNodeKey", () => {
  * the token segments with nothing dangling after them. `formatUsage` itself is **not** changed: a conversation
  * message that says `$0.0000` is that view's own decision.
  */
+/**
+ * The sidebar treeview (T52.1): the newest-first, capped window over what `fleetGroups` returned, and the two
+ * strings a sidebar row carries. `fleetGroups` hands the list oldest-first, so "the latest five" is the tail
+ * read from the other end — no new ordering rule, just the existing one reversed (T52 plan decision 4).
+ */
+describe("sidebarTree", () => {
+	const agent = (id: string, children: FleetNode[] = []): AgentNode => ({
+		kind: "agent",
+		row: row({ id }),
+		children,
+	});
+
+	it("is newest-first: the reversal of fleetGroups' oldest-first order", () => {
+		const { nodes, older } = sidebarTree([agent("a"), agent("b"), agent("c")], SIDEBAR_FLEET_LIMIT);
+		expect(labels(nodes)).toEqual(["c", "b", "a"]);
+		expect(older).toBe(0);
+	});
+
+	it("takes the limit from the front and counts the dropped tail as older", () => {
+		const { nodes, older } = sidebarTree([agent("a"), agent("b"), agent("c"), agent("d")], 2);
+		expect(labels(nodes)).toEqual(["d", "c"]);
+		expect(older).toBe(2);
+	});
+
+	// The cap is on top-level nodes only: cutting a child from its parent is the one thing `fleetGroups`
+	// went to some trouble to prevent, so a shown node brings ALL its children with it (decision 4).
+	it("counts older in top-level nodes only, and a capped node's children all survive", () => {
+		const parent = agent("p", [agent("c1"), agent("c2")]);
+		const { nodes, older } = sidebarTree([parent, agent("x"), agent("y"), agent("z")], 2);
+		expect(labels(nodes)).toEqual(["z", "y"]);
+		expect(older).toBe(2);
+		const shown = sidebarTree([agent("a"), parent], 1);
+		expect(labels(shown.nodes)).toEqual(["p"]);
+		const withParent = sidebarTree([agent("a"), parent], 2);
+		expect(labels((withParent.nodes[0] as AgentNode).children)).toEqual(["c1", "c2"]);
+	});
+
+	it("drops nobody when the limit is larger than the list", () => {
+		const { nodes, older } = sidebarTree([agent("a"), agent("b")], SIDEBAR_FLEET_LIMIT);
+		expect(labels(nodes)).toEqual(["b", "a"]);
+		expect(older).toBe(0);
+	});
+
+	it("has nothing to show for an empty list", () => {
+		expect(sidebarTree([], SIDEBAR_FLEET_LIMIT)).toEqual({ nodes: [], older: 0 });
+	});
+
+	it("is capped at five, and that number belongs to the module, not a prop", () => {
+		expect(SIDEBAR_FLEET_LIMIT).toBe(5);
+	});
+});
+
+describe("sidebarRowText", () => {
+	// The pairing exists so the two segments that fit 11 rem are covered once, in the module, instead of as
+	// two branches in markup: the label is the row's title and the whole detail line is the row's tooltip.
+	it("pairs the row's title with its full detail line", () => {
+		const r = row({ type: "researcher", description: "reads the repo", status: "completed", durationMs: 2500 });
+		const text = fleetRowText(r);
+		expect(sidebarRowText(r)).toEqual({ label: text.title, hint: text.meta });
+		expect(sidebarRowText(r).label).toBe("researcher · reads the repo");
+		expect(sidebarRowText(r).hint).toBe("completed · 2.5s");
+	});
+});
+
+describe("olderLine", () => {
+	it("names the number of hidden nodes, one or many", () => {
+		expect(olderLine(7)).toBe("show older · 7 more");
+		expect(olderLine(1)).toBe("show older · 1 more");
+	});
+});
+
 describe("transcriptUsageText", () => {
 	const usage = (over: Partial<RenderedUsage> = {}): RenderedUsage => ({
 		input: 1200,
