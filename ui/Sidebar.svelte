@@ -262,8 +262,11 @@
 					<!-- The conversation's own subagents, under the row it belongs to (T52.4). Gated the way
 						the activity panel gates its fleet block: nothing when the extension does not answer
 						for this conversation (decision 6), and SidebarFleet renders nothing for an empty
-						tree. Keyed on the path: the <li> is moved, not rebuilt, and without the key one
-						conversation's "show older" window and collapse ride into the next. -->
+						tree. What actually keeps one conversation's state out of the next is the conditional
+						gate itself: the component is destroyed when its session goes inactive, so the "show
+						older" window resets per conversation (pinned by the app.test.ts carry-over test). The
+						key is belt-and-braces for a future restructure that could let Svelte reuse the
+						instance; collapse is a global preference and never rode along. -->
 					{#if app.fleet?.availability === "available"}
 						<SidebarFleet key={session.path} nodes={tree} />
 					{/if}
