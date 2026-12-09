@@ -62,6 +62,9 @@ const OMITS = "thinking and tool calls are not shown here";
 
 const said = (text: string): RenderedMessage[] => [{ role: "assistant", blocks: [{ kind: "text", text }] }];
 
+/** The host path T46.4 left on a row, planted here as a field the wire no longer declares (moved from the panel's fleet tests). */
+const HOST_PATH = "/home/pi/.pi/agent/sessions/p.jsonl";
+
 /** Commands of one type, with that command's own fields readable. */
 const sent = <T extends ClientCommand["type"]>(transport: FakeTransport, type: T): Extract<ClientCommand, { type: T }>[] =>
 	transport.sent.filter((command): command is Extract<ClientCommand, { type: T }> => command.type === type);
@@ -235,6 +238,19 @@ describe("the agent's transcript", () => {
 		expect(region()!.textContent).toContain("four files, no tests");
 	});
 
+	// L4/L10, moved from the panel's fleet tests (decision 7): reading a transcript must not be a way to learn
+	// where the store keeps it. The row is handed the host path the way a leak would, and the entries come
+	// back; neither puts a path on screen.
+	it("puts no host session path on screen with a transcript open", async () => {
+		const { transport } = await mountView({ p: { ...row(), sessionFile: HOST_PATH } as unknown as FleetRow });
+		await answer(transport, transcriptReads(transport).at(-1)!.requestId!, { ok: true, agentId: "p", entries: said("wrote /tmp/out.txt") });
+		expect(region()!.textContent).toContain("/tmp/out.txt"); // control: the entries are on screen
+		expect(document.body.innerHTML).not.toContain(HOST_PATH);
+		expect(document.body.textContent).not.toContain("/home/");
+		expect(document.body.textContent).not.toContain(".jsonl");
+		expect(document.body.innerHTML).not.toContain("sessionFile");
+	});
+
 	// The rows the host cannot reach persist nothing (`$SA/src/index.ts:521`), so the view says so in the
 	// row's own words instead of showing an empty transcript.
 	it("says an owned row keeps no transcript, and cannot be controlled", async () => {
@@ -319,5 +335,17 @@ describe("the agent's controls", () => {
 		await answerControl(transport, steers[0]!.requestId!, { ok: true, agentId: "p", settled: false });
 		expect(outcome()).toContain("sent — this agent has your message");
 		expect(outcome()).not.toContain("unwinding");
+	});
+
+	// `settled: false` is a success with a caveat, not a failure: the stop was requested and the agent has not
+	// finished unwinding. Saying "stopped" here would be the same lie in the other direction. Moved from the
+	// panel's fleet tests (decision 7).
+	it("says a stop that has not settled is still unwinding", async () => {
+		const { transport } = await mountView();
+		fireEvent.click(stopButton());
+		await tick();
+		await answerControl(transport, sent(transport, "subagentStop").at(-1)!.requestId!, { ok: true, agentId: "p", settled: false });
+		expect(outcome()).toContain("still unwinding");
+		expect(outcome()).not.toContain("stopped —");
 	});
 });
