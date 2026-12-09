@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { loadTreeOpen, saveTreeOpen } from "./lib/panels.ts";
-	import { fleetNodeKey, olderLine, sidebarRowText, sidebarTree, workflowLine, SIDEBAR_FLEET_LIMIT, type FleetNode } from "./lib/fleet-view.ts";
+	import { fleetNodeKey, olderLine, openable, sidebarRowText, sidebarTree, workflowLine, SIDEBAR_FLEET_LIMIT, type FleetNode } from "./lib/fleet-view.ts";
 	import type { FleetRow } from "../src/server/protocol.ts";
 
 	// `nodes` and a callback — no `app`, no socket (T52 plan decision 1, T53 keeps it): a pure render of what
@@ -28,8 +28,8 @@
 		<!-- Decision 7: plain nested `<ul>`s, not `role="tree"` — the rows are not activatable, so the ARIA tree
 		     machinery would be a promise this list cannot keep. One `aria-label` says what the list is. -->
 		<ul class="agents" aria-label="Subagents">
-			<!-- Keyed on the node's own identity, for the reason `ui/ActivityPanel.svelte` keys its list: a later
-			     frame can sort a new node in front of an opened group and by index that closes it. -->
+			<!-- Keyed on the node's own identity: a later frame can sort a new node in front of an opened
+			     group and by index that closes it. -->
 			{#each windowed.nodes as node (fleetNodeKey(node))}
 				{@render nodeItem(node)}
 			{/each}
@@ -43,7 +43,7 @@
 {#snippet nodeItem(node: FleetNode)}
 	{#if node.kind === "workflow"}
 		<!-- Decision 5: a workflow group keeps its own `<details>`, collapsed by default — up to sixteen rows
-		     inside a list already capped at five. Its line is `workflowLine`, the panel's wording. -->
+		     inside a list already capped at five. Its line is `workflowLine`, `ui/lib/fleet-view.ts`'s. -->
 		<li class="workflow" data-workflow={node.workflowId}>
 			<details>
 				<summary>{workflowLine(node)}</summary>
@@ -64,9 +64,15 @@
 	<!-- T53 decision 8: the label is a button — the keyboard route and the accessible name come free, and
 	     pressing it opens the agent's chat. Still no controls here (T52 decision 2): no input, no steer or
 	     stop. The button sits inside the `<li>` and never wraps the children, so the tree's own `<details>`
-	     headers and "show older" stay outside it. -->
+	     headers and "show older" stay outside it. The gate is `openable(row)`, the old panel's rule
+	     (T46.6.2 decision 5): a nested or workflow-owned child keeps no session of its own, so its row stays
+	     the plain line it always was — no button, no `onopen`. -->
 	<li data-agent={r.id} data-status={r.status} title={text.hint}>
-		<button type="button" onclick={() => onopen(r.id)}>{text.label}</button>
+		{#if openable(r)}
+			<button type="button" onclick={() => onopen(r.id)}>{text.label}</button>
+		{:else}
+			{text.label}
+		{/if}
 		{#if children.length}
 			<!-- The cap counts top-level nodes only: a shown node brings all its children, nested one list down. -->
 			<ul class="agents">

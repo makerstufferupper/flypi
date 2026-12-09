@@ -15,6 +15,7 @@ import type { FlypiAttachment } from "../../src/shared/attachments.ts";
 import { emptyTranscript, applyEvent, type Transcript } from "../../src/shared/transcript.ts";
 import { applyPerfEvent, emptyPerf, hasMeasurement, type Perf } from "../../src/shared/metrics.ts";
 import { loadLastAnswer, forgetLastAnswer, modelName, saveLastAnswer } from "./last-answer.ts";
+import { fleetRowById, openable } from "./fleet-view.ts";
 import type { FleetControl, FleetControlVerb, FleetTranscriptRead } from "./fleet-view.ts";
 import type { ClientCommand, ConfigFileEdit, ConfigSnapshot, DebugInfo, DefaultsEdit, EndpointEdit, ExtensionUiFrame, McpEdit, McpStatusSnapshot, MemoryEdit, MemorySnapshot, PackagesSnapshot, PiVersions as PiVersionsSnapshot, SchedulerSnapshot, SecretEdit, SecretsSnapshot, ServerFrame, SessionSummary, SubagentAgentsSnapshot, SubagentsSnapshot } from "../../src/server/protocol.ts";
 import type { ResourceName } from "../../src/shared/resources.ts";
@@ -754,10 +755,16 @@ export class FlypiAppState {
 	/**
 	 * Show one agent's chat in the main column (T53.1, decision 3): name the agent and open the transcript read
 	 * in the same call, so the view never shows a transcript nobody asked to load.
+	 *
+	 * Gated on `openable` the way the old panel gated its transcript button (T46.6.2 decision 5): a nested or
+	 * workflow-owned row keeps no session of its own, so its read could only come back refused — a
+	 * non-openable or unknown id sets no pointer and puts nothing on the wire.
 	 */
 	openAgentChat(agentId: string): void {
 		const chat = this.#activeChat();
 		if (!chat) return;
+		const row = fleetRowById(chat.fleet, agentId);
+		if (!row || !openable(row)) return;
 		this.viewingAgent = agentId;
 		this.#openFleetTranscript(chat, agentId);
 	}

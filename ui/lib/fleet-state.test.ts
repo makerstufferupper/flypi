@@ -560,6 +560,23 @@ describe("the viewed agent chat", () => {
 		expect(app.fleetTranscript("a1")).toMatchObject({ open: true, loading: true });
 	});
 
+	// The old activity panel gated its transcript button on `openable(row)` (T46.6.2 decision 5), and the gate
+	// lives in the state too: a nested or workflow-owned child keeps no session of its own, so its read could
+	// only come back refused. A non-openable or unknown id sets no pointer and puts nothing on the wire — the
+	// click the panel never offered must not become one here.
+	it("does nothing for a non-openable or unknown row", () => {
+		const { app, transport } = openOne();
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: { a1: agent(), kid: agent({ id: "kid", parentAgentId: "a1", depth: 2 }) } });
+
+		app.openAgentChat("kid"); // a nested child: owned by its parent, so not openable
+		expect(app.viewingAgent).toBeNull();
+		app.openAgentChat("nobody"); // and an id the snapshot never held
+		expect(app.viewingAgent).toBeNull();
+
+		expect(transcriptReads(transport)).toHaveLength(0);
+		expect(sentOf(transport, "subagentStop")).toHaveLength(0);
+	});
+
 	// Decision 3: one click, one wire request — the same pair a panel click performs, so a row already read
 	// (open, closed, or viewed before) re-opens from its existing read and asks for nothing.
 	it("does not ask again for a row whose read is already there", () => {

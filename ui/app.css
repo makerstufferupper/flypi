@@ -212,7 +212,9 @@ details.thinking summary { cursor: pointer; color: var(--muted); font-size: 12px
 /* The header: the way back above the name it returns from, and the name at heading size like every other
    view's (the settings panel's h2 is the pattern). */
 [data-role='agent-back'] { margin-bottom: 0.3rem; }
-[data-role='agent-name'] { font-size: 1rem; margin: 0; }
+/* Scoped through the view's own header: the settings panel's agent list carries a `<code data-role="agent-name">`
+   too, and a bare rule would restyle it. */
+.agent-head [data-role='agent-name'] { font-size: 1rem; margin: 0; }
 .fleet-meta { color: var(--muted); font-size: 12px; margin: 0; }
 .fleet-nocontrol { margin: 0; color: var(--muted); font-size: 11.5px; }
 .fleet-notranscript { margin: 0; color: var(--muted); font-size: 11.5px; }

@@ -47,8 +47,9 @@
 	/** Sessions that finished a turn after you last looked at them: the row is bold until opened again. */
 	const unread = $derived(new Set(app.sessions.filter((session) => app.isUnread(session.path)).map((session) => session.path)));
 
-	// The fleet of the conversation on screen, grouped by the same `fleetGroups` the activity panel renders
-	// through (T52 plan decision 3), so the two lists cannot disagree about order, nesting or membership.
+	// The fleet of the conversation on screen, grouped through `fleetGroups` (T52 plan decision 3). The activity
+	// panel no longer lists subagents (T53.4): this tree is the page's fleet index, and its rows open the agent's
+	// chat in the main column.
 	const tree = $derived(fleetGroups(app.fleet));
 
 	// Desktop notifications (ui/lib/notify.ts). The browser's permission can only be asked for from a
@@ -273,10 +274,10 @@
 				>
 					<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l.8 12.5h9.4L17.5 7M10.2 10.5v6m3.6-6v6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
 				</button>
-				<!-- The conversation's own subagents, under the row it belongs to (T52.4). Gated the way
-					the activity panel gates its fleet block: nothing when the extension does not answer
-					for this conversation (decision 6), and SidebarFleet renders nothing for an empty
-					tree. What actually keeps one conversation's state out of the next is the conditional
+				<!-- The conversation's own subagents, under the row it belongs to (T52.4). Nothing when the
+					extension does not answer for this conversation (decision 6), and SidebarFleet renders
+					nothing for an empty tree; the rows open the agent's chat in the main column (T53).
+					What actually keeps one conversation's state out of the next is the conditional
 					gate itself: the component is destroyed when its session goes inactive, so the "show
 					older" window resets per conversation (pinned by the app.test.ts carry-over test). The
 					key is belt-and-braces for a future restructure that could let Svelte reuse the

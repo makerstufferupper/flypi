@@ -30,7 +30,7 @@
      clears the view. The agent can leave the snapshot while this is open — a fleet frame replaces the record
      — so the name is only ever rendered when the row is there: the view keeps its way back and drops the
      name rather than inventing one, and the transcript read stands on its own. -->
-<header>
+<header class="agent-head">
 	<button type="button" data-role="agent-back" onclick={() => app.closeAgentChat()}>back to the conversation</button>
 	{#if row && text}
 		<h2 data-role="agent-name">{text.title}</h2>

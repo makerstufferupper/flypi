@@ -6,8 +6,9 @@
  * the window cap, the two levels of collapse, and that a row is a read-only line. The order, the nesting and
  * every string on a row come from `ui/lib/fleet-view.ts` and are covered there.
  *
- * - Decision 2 (T53 shape): a row's label is a `<button>` that opens the agent's chat (`onopen`), and nothing
- *   else — no input, no steer or stop. The controls live in the agent view; the sidebar is the index.
+ * - Decision 2 (T53 shape): an openable row's label is a `<button>` that opens the agent's chat (`onopen`),
+ *   and nothing else — no input, no steer or stop. The controls live in the agent view; the sidebar is the
+ *   index. Owned rows (the old panel's gate, `openable`) stay plain lines with no button.
  * - Decision 8: the row's visible line is `sidebarRowText().label`, and the six-segment detail is the row's
  *   `title` attribute.
  * - Decision 5: the tree has its own `<details>` header (open by default, remembered through
@@ -94,10 +95,22 @@ describe("the sidebar fleet tree", () => {
 		await tick();
 		expect(opened).toEqual([]);
 
-		// A member's own button does open — it names an agent like any other row.
-		fireEvent.click(group.querySelector("[data-agent='m1'] button")!);
+		// A workflow member is never openable — the group owns it — so its row renders plain, the way the old
+		// panel left owned rows: no button to press, and nothing to open.
+		expect(group.querySelector("[data-agent='m1'] button")).toBeNull();
+		expect(opened).toEqual([]);
+	});
+
+	// The press belongs to the row's own button, not to the `<li>` around it: a handler on the list item would
+	// take the click as it bubbles and open the child and its parent together.
+	it("opens the row whose button was pressed, and nothing of its ancestors", async () => {
+		const opened: string[] = [];
+		// Nesting is the node tree's own contract; this child's row names no parent, so — like any openable row —
+		// it carries the button.
+		mount([agent("parent", {}, [agent("child")])], (id) => opened.push(id));
+		fireEvent.click(li("child")!.querySelector("button")!);
 		await tick();
-		expect(opened).toEqual(["m1"]);
+		expect(opened).toEqual(["child"]);
 	});
 
 	// The cap counts top-level nodes only, and a shown node brings its children: the child sits inside its

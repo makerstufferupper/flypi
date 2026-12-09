@@ -1298,6 +1298,38 @@ describe("the sidebar", () => {
 		expect(document.querySelector("[data-role='agent-back']")).toBeNull();
 		expect(document.querySelector(".messages")).toBeTruthy();
 	});
+
+	// The same clearing, pinned through the switch the sidebar actually makes: a row for a session the page
+	// already holds goes through `openSession` on a known path (`#setActive`), never through a result frame —
+	// and the viewed agent must not outlive the conversation whose row was left.
+	it("clears the agent view when another held session's row is clicked", async () => {
+		const transport = await mount();
+		await bind(transport);
+		const at = "2026-01-01T00:00:00.000Z";
+		transport.emit({
+			type: "result",
+			requestId: "r2",
+			sessions: [
+				{ path: "/tmp/s.jsonl", name: "s.jsonl", modified: at, messageCount: 2, firstMessage: "" },
+				{ path: "/tmp/a.jsonl", name: "a.jsonl", modified: at, messageCount: 4, firstMessage: "" },
+			],
+		});
+		// Hold the second session, then click back to the first: both rows are held chats from here on.
+		transport.emit({ type: "result", requestId: "r7", conversationId: "c2", sessionPath: "/tmp/a.jsonl" });
+		await tick();
+		openRowByPath("/tmp/s.jsonl");
+		await tick();
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: fleetAgents("a1") });
+		await tick();
+		fireEvent.click(document.querySelector(".sessions li [data-agent='a1'] button")!);
+		await tick();
+		expect(document.querySelector("[data-role='agent-back']")).toBeTruthy(); // control: the view is open
+
+		openRowByPath("/tmp/a.jsonl");
+		await tick();
+		expect(document.querySelector("[data-role='agent-back']")).toBeNull();
+		expect(document.querySelector(".messages")).toBeTruthy();
+	});
 });
 
 describe("the debug panel", () => {
