@@ -26,6 +26,10 @@
 	});
 </script>
 
+<!-- The single root is the layout's contract: `.main` is `display: contents` (ui/app.css), so every root node
+     would auto-place as its own grid item. `class="chat"` is the same single-root placement Chat.svelte
+     carries — the panel styling and column position come from the existing `.chat` rules. -->
+<section class="chat" aria-label="Agent chat">
 <!-- The way out is this view's own (decision 4); the sidebar is the navigation home and a session switch
      clears the view. The agent can leave the snapshot while this is open — a fleet frame replaces the record
      — so the name is only ever rendered when the row is there: the view keeps its way back and drops the
@@ -104,3 +108,4 @@
 {#if text?.noTranscriptReason}
 	<p class="fleet-notranscript" data-role="fleet-notranscript">{text.noTranscriptReason}</p>
 {/if}
+</section>

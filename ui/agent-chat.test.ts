@@ -88,7 +88,7 @@ async function answerControl(transport: FakeTransport, requestId: string, contro
 async function mountView(
 	agents: Record<string, FleetRow> = tree,
 	id = "p",
-): Promise<{ app: FlypiAppState; transport: FakeTransport; rerender: (props: { agentId: string }) => Promise<void> }> {
+): Promise<{ app: FlypiAppState; transport: FakeTransport; rerender: (props: { agentId: string }) => Promise<void>; container: HTMLElement }> {
 	const transport = new FakeTransport();
 	const app = new FlypiAppState(transport);
 	app.watch();
@@ -101,7 +101,7 @@ async function mountView(
 	await tick();
 	const view = render(AgentChat as Parameters<typeof render>[0], { props: { app, agentId: id } });
 	await tick();
-	return { app, transport, rerender: view.rerender };
+	return { app, transport, rerender: view.rerender, container: view.container };
 }
 
 const name = () => document.querySelector("[data-role='agent-name']")?.textContent ?? "";
@@ -126,6 +126,16 @@ afterEach(() => {
 });
 
 describe("the agent chat's header", () => {
+	// The layout's single-root contract: `.main` is `display: contents` (ui/app.css), so every root node of
+	// this view auto-places as its own grid item of `.layout` — the live-page bug that put the transcript in
+	// the gutter column. Chat.svelte holds one `<section class="chat">`; this view must hold exactly one root
+	// with that class, or the page breaks in a way jsdom's layout-blind queries cannot see.
+	it("renders exactly one root element, carrying the chat's own placement", async () => {
+		const { container } = await mountView();
+		expect(container.children).toHaveLength(1);
+		expect(container.firstElementChild!.classList.contains("chat")).toBe(true);
+	});
+
 	it("names the agent, shows its status line, and goes back on click", async () => {
 		const { app } = await mountView();
 		expect(name()).toBe("general-purpose · plans the work");
