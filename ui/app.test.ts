@@ -1226,6 +1226,78 @@ describe("the sidebar", () => {
 		expect(document.querySelectorAll("[data-role='sidebar-fleet'] [data-agent]")).toHaveLength(5);
 		expect(older()?.textContent).toBe("show older · 1 more");
 	});
+
+	// T53.3: the row is a button, and pressing it opens that agent's chat in the main column — replacing the
+	// conversation's `Chat`, with the activity column untouched beside it (decision 1). The row stays a
+	// descendant of `.sessions li` only, so the T52.6 `> li` selectors keep counting session rows alone.
+	it("clicking a sidebar fleet row opens the agent's chat in the main column", async () => {
+		const transport = await mount();
+		await bind(transport);
+		transport.emit({
+			type: "result",
+			requestId: "r2",
+			sessions: [{ path: "/tmp/s.jsonl", name: "This one", modified: "2026-01-01T00:00:00.000Z", messageCount: 2, firstMessage: "" }],
+		});
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: fleetAgents("a1") });
+		await tick();
+		const button = document.querySelector(".sessions li [data-role='sidebar-fleet'] [data-agent='a1'] button");
+		expect(button).toBeTruthy();
+		fireEvent.click(button!);
+		await tick();
+		// The agent view is on screen in the main column, and the conversation's chat is not.
+		expect(document.querySelector("[data-role='agent-back']")).toBeTruthy();
+		expect(document.querySelector("[data-role='agent-name']")?.textContent).toBe("general-purpose");
+		expect(document.querySelector(".messages")).toBeNull();
+		// The activity column stays (decision 1).
+		expect(document.querySelector("#flypi-activity")).toBeTruthy();
+		// One click, one wire request: opening the view opens the transcript read in the same call (decision 3).
+		expect(sent(transport, "subagentTranscript")).toEqual([expect.objectContaining({ conversationId: "c1", agentId: "a1" })]);
+	});
+
+	// The way out is the view's own (decision 4): the back control puts the conversation back, transcript intact.
+	it("the agent view's back control returns to the conversation", async () => {
+		const transport = await mount();
+		await bind(transport);
+		await replay(transport);
+		transport.emit({
+			type: "result",
+			requestId: "r2",
+			sessions: [{ path: "/tmp/s.jsonl", name: "This one", modified: "2026-01-01T00:00:00.000Z", messageCount: 2, firstMessage: "" }],
+		});
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: fleetAgents("a1") });
+		await tick();
+		fireEvent.click(document.querySelector(".sessions li [data-agent='a1'] button")!);
+		await tick();
+		expect(document.querySelector("[data-role='agent-back']")).toBeTruthy();
+
+		fireEvent.click(document.querySelector("[data-role='agent-back']")!);
+		await tick();
+		expect(document.querySelector("[data-role='agent-back']")).toBeNull();
+		expect(document.querySelector(".messages")).toBeTruthy();
+		expect(screen.getByText("fix the failing test in this repo")).toBeTruthy();
+	});
+
+	// The viewed agent cannot outlive its conversation (decision 2): switching sessions clears the view, so
+	// the next conversation shows its own chat, not the agent the previous one had open.
+	it("switching sessions clears the agent view and shows the conversation", async () => {
+		const transport = await mount();
+		await bind(transport);
+		transport.emit({
+			type: "result",
+			requestId: "r2",
+			sessions: [{ path: "/tmp/s.jsonl", name: "This one", modified: "2026-01-01T00:00:00.000Z", messageCount: 2, firstMessage: "" }],
+		});
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: fleetAgents("a1") });
+		await tick();
+		fireEvent.click(document.querySelector(".sessions li [data-agent='a1'] button")!);
+		await tick();
+		expect(document.querySelector("[data-role='agent-back']")).toBeTruthy();
+
+		transport.emit({ type: "result", requestId: "r7", conversationId: "c2", sessionPath: "/tmp/a.jsonl" });
+		await tick();
+		expect(document.querySelector("[data-role='agent-back']")).toBeNull();
+		expect(document.querySelector(".messages")).toBeTruthy();
+	});
 });
 
 describe("the debug panel", () => {

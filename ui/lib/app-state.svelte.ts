@@ -459,6 +459,9 @@ export class FlypiAppState {
 	}
 
 	#setActive(chat: Chat): void {
+		// Switching to a chat already on the page leaves its conversation too (openSession on a known path), so
+		// the viewed agent chat — which names an agent of the conversation being left — goes with it (T53, decision 2).
+		if (this.activeChatId !== chat.id) this.viewingAgent = null;
 		this.activeChatId = chat.id;
 		chat.unread = false;
 		this.#syncSubscriptions();
@@ -469,6 +472,9 @@ export class FlypiAppState {
 	 * on that file (rebuilding it only when the conversation really changed); `new` and `fork` make a new one.
 	 */
 	#adopt(conversationId: string, sessionPath: string | undefined, target: BindTarget): Chat {
+		// Adopting a conversation is navigation to it (new, open or fork): the viewed agent chat names an agent of
+		// the conversation the page is leaving, so the view cannot outlive it (T53, decision 2).
+		this.viewingAgent = null;
 		const existing =
 			target.kind === "open"
 				? (this.chats.find((chat) => (sessionPath ? chat.sessionPath === sessionPath : false)) ?? this.chats.find((chat) => chat.conversationId === conversationId))

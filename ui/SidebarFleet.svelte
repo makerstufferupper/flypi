@@ -3,9 +3,9 @@
 	import { fleetNodeKey, olderLine, sidebarRowText, sidebarTree, workflowLine, SIDEBAR_FLEET_LIMIT, type FleetNode } from "./lib/fleet-view.ts";
 	import type { FleetRow } from "../src/server/protocol.ts";
 
-	// `nodes` only — no `app`, no socket (T52 plan decision 1 / the Shape section): a pure render of what
+	// `nodes` and a callback — no `app`, no socket (T52 plan decision 1, T53 keeps it): a pure render of what
 	// `fleetGroups` already produced, so this component and its test stay separately coverable.
-	let { nodes }: { nodes: FleetNode[] } = $props();
+	let { nodes, onopen }: { nodes: FleetNode[]; onopen: (agentId: string) => void } = $props();
 
 	// The "show older" window (decision 4): five at a time, walking back — pressing widens it by one window
 	// and `sidebarTree` recomputes what is left over, so there is no one-shot "show all".
@@ -61,10 +61,12 @@
 
 {#snippet row(r: FleetRow, children: FleetNode[])}
 	{@const text = sidebarRowText(r)}
-	<!-- Decision 2: read-only — the visible line is the label, the whole meta is the `title`, and there is no
-	     button, input or click target here. Controls stay in the activity panel. -->
+	<!-- T53 decision 8: the label is a button — the keyboard route and the accessible name come free, and
+	     pressing it opens the agent's chat. Still no controls here (T52 decision 2): no input, no steer or
+	     stop. The button sits inside the `<li>` and never wraps the children, so the tree's own `<details>`
+	     headers and "show older" stay outside it. -->
 	<li data-agent={r.id} data-status={r.status} title={text.hint}>
-		{text.label}
+		<button type="button" onclick={() => onopen(r.id)}>{text.label}</button>
 		{#if children.length}
 			<!-- The cap counts top-level nodes only: a shown node brings all its children, nested one list down. -->
 			<ul class="agents">

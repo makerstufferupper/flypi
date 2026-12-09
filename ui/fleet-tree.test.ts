@@ -6,8 +6,8 @@
  * the window cap, the two levels of collapse, and that a row is a read-only line. The order, the nesting and
  * every string on a row come from `ui/lib/fleet-view.ts` and are covered there.
  *
- * - Decision 2: a row has no control of any kind — no button, no input, no click target. The panel owns the
- *   controls; the sidebar is the index.
+ * - Decision 2 (T53 shape): a row's label is a `<button>` that opens the agent's chat (`onopen`), and nothing
+ *   else — no input, no steer or stop. The controls live in the agent view; the sidebar is the index.
  * - Decision 8: the row's visible line is `sidebarRowText().label`, and the six-segment detail is the row's
  *   `title` attribute.
  * - Decision 5: the tree has its own `<details>` header (open by default, remembered through
@@ -38,8 +38,8 @@ const agent = (id: string, over: Partial<FleetRow> = {}, children: FleetNode[] =
 	children,
 });
 
-function mount(nodes: FleetNode[]): void {
-	render(SidebarFleet as Parameters<typeof render>[0], { props: { nodes } });
+function mount(nodes: FleetNode[], onopen: (agentId: string) => void = () => {}): void {
+	render(SidebarFleet as Parameters<typeof render>[0], { props: { nodes, onopen } });
 }
 
 const tree = () => document.querySelector<HTMLDetailsElement>("[data-role='sidebar-fleet']");
@@ -55,13 +55,49 @@ afterEach(() => {
 });
 
 describe("the sidebar fleet tree", () => {
-	it("renders a top-level row as one read-only line with the detail as its tooltip", async () => {
-		mount([agent("p", { description: "plans the work" })]);
+	it("renders a top-level row as a button that opens the agent, with the detail as its tooltip", async () => {
+		const opened: string[] = [];
+		mount([agent("p", { description: "plans the work" })], (id) => opened.push(id));
 		expect(li("p")?.textContent?.trim()).toBe("general-purpose · plans the work");
-		// Decision 8: the whole meta line is the tooltip, not a second visible segment.
+		// Decision 8 (T52, unchanged): the whole meta line is the tooltip, not a second visible segment.
 		expect(attr("p", "title")).toBe("running");
-		// Decision 2: no affordance of any kind on the row — the tree is an index, not a control surface.
-		expect(document.querySelector("button, input, a[href], [role='button'], [tabindex]")).toBeNull();
+		// Decision 8 (T53): the row's label is a button — keyboard route and accessible name come free — and
+		// pressing it opens the agent it names.
+		const button = li("p")!.querySelector("button")!;
+		expect(button.tagName).toBe("BUTTON");
+		fireEvent.click(button);
+		await tick();
+		expect(opened).toEqual(["p"]);
+		// Decision 2 still holds for *controls*: no input, steer or stop anywhere in the tree.
+		expect(document.querySelector("input, select, [data-role*='steer'], [data-role*='stop']")).toBeNull();
+		expect(document.querySelectorAll("button")).toHaveLength(1);
+	});
+
+	// The tree's own furniture is not the agent's: opening a group or widening the window must never open an
+	// agent — the only way `onopen` fires is a press on a row's own button.
+	it("never calls onopen from the header, a workflow group's summary, or 'show older'", async () => {
+		const opened: string[] = [];
+		mount(
+			[
+				...[1, 2, 3, 4, 5, 6].map((n) => agent(`a${n}`)),
+				{ kind: "workflow", workflowId: "wf", rows: [row({ id: "m1", workflowId: "wf" })] },
+			],
+			(id) => opened.push(id),
+		);
+		const details = tree()!;
+		fireEvent.click(details.querySelector("summary")!); // the tree's own header
+		await tick();
+		fireEvent.click(details.querySelector("summary")!); // …and back
+		fireEvent.click(older()!); // widen the window
+		const group = document.querySelector("[data-workflow='wf']")!;
+		fireEvent.click(group.querySelector("summary")!); // the workflow group's own header
+		await tick();
+		expect(opened).toEqual([]);
+
+		// A member's own button does open — it names an agent like any other row.
+		fireEvent.click(group.querySelector("[data-agent='m1'] button")!);
+		await tick();
+		expect(opened).toEqual(["m1"]);
 	});
 
 	// The cap counts top-level nodes only, and a shown node brings its children: the child sits inside its

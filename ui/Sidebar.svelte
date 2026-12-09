@@ -282,7 +282,7 @@
 					key is belt-and-braces for a future restructure that could let Svelte reuse the
 					instance; collapse is a global preference and never rode along. -->
 				{#if session.path === app.sessionPath && app.fleet?.availability === "available"}
-					<SidebarFleet key={session.path} nodes={tree} />
+					<SidebarFleet key={session.path} nodes={tree} onopen={(agentId) => app.openAgentChat(agentId)} />
 				{/if}
 			</li>
 		{/each}

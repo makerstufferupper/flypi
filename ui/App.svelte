@@ -4,6 +4,7 @@
 	import type { Transport } from "./lib/client.ts";
 	import Sidebar from "./Sidebar.svelte";
 	import Chat from "./Chat.svelte";
+	import AgentChat from "./AgentChat.svelte";
 	import ActivityPanel from "./ActivityPanel.svelte";
 	import SettingsPanel from "./SettingsPanel.svelte";
 	import SecretsPanel from "./SecretsPanel.svelte";
@@ -293,7 +294,13 @@
 					 same way (docs/memory.md Phase 6). -->
 				<MemoryPanel {app} />
 			{:else}
-				<Chat {app} />
+				<!-- The viewed agent's chat replaces the conversation's (T53): it is page state, not a route, and a
+				     session switch clears it. The activity column stays as it is (decision 1). -->
+				{#if app.viewingAgent}
+					<AgentChat {app} agentId={app.viewingAgent} />
+				{:else}
+					<Chat {app} />
+				{/if}
 				{@render gutter("activity")}
 				<ActivityPanel {app} sheet={sheet} onsheet={toggleSheet} />
 			{/if}
