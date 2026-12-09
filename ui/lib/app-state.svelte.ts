@@ -137,6 +137,13 @@ export class FlypiAppState {
 	 * (ui/lib/route.ts).
 	 */
 	view = $state<View>("chat");
+	/**
+	 * Which agent's chat replaces the conversation's chat in the main column (T53, decision 2). Not a `View`
+	 * and not in the URL: it is what-you-are-looking-at, not where-the-page-is, and it names an agent of the
+	 * conversation on screen — so it dies with it, cleared wherever the per-chat fleet state resets
+	 * (`#resetChat`).
+	 */
+	viewingAgent = $state<string | null>(null);
 	connected = $state(false);
 	/** Last thing the server said went wrong and that was not about one conversation — shown in the chat. */
 	pageError = $state<string | undefined>(undefined);
@@ -440,6 +447,8 @@ export class FlypiAppState {
 		// The controls describe agents of the conversation that was forgotten, and the new one may have a row
 		// of the same id: an answer to the old one must not land on the new one's row.
 		chat.fleetControls = undefined;
+		// The viewed agent chat names an agent of the conversation that was just forgotten (T53, decision 2).
+		this.viewingAgent = null;
 		chat.interruptedAt = undefined;
 		chat.extensionNotes = [];
 		chat.extensionDialog = undefined;
@@ -715,10 +724,41 @@ export class FlypiAppState {
 			seen.open = !seen.open;
 			return;
 		}
+		this.#openFleetTranscript(chat, agentId);
+	}
+
+	/**
+	 * Open one row's transcript read — or keep the read already there when the row was read before (T53.1:
+	 * `openAgentChat` goes through here, so the view never shows a transcript nobody asked to load, and one
+	 * click issues one wire request, the same pair a panel click performs).
+	 */
+	#openFleetTranscript(chat: Chat, agentId: string): void {
+		chat.fleetTranscripts ??= {};
+		const seen = chat.fleetTranscripts[agentId];
+		if (seen) {
+			seen.open = true;
+			return;
+		}
 		chat.fleetTranscripts[agentId] = { open: true, loading: true, entries: [] };
 		// Read back through the state tree rather than kept from the literal above: whatever answers later has to
 		// write the object the panel is bound to, or the transcript arrives and never repaints.
 		this.#loadTranscript(chat, agentId, chat.fleetTranscripts[agentId]!);
+	}
+
+	/**
+	 * Show one agent's chat in the main column (T53.1, decision 3): name the agent and open the transcript read
+	 * in the same call, so the view never shows a transcript nobody asked to load.
+	 */
+	openAgentChat(agentId: string): void {
+		const chat = this.#activeChat();
+		if (!chat) return;
+		this.viewingAgent = agentId;
+		this.#openFleetTranscript(chat, agentId);
+	}
+
+	/** Back to the conversation. Only the pointer clears: the read is kept, so a re-open asks for nothing. */
+	closeAgentChat(): void {
+		this.viewingAgent = null;
 	}
 
 	/**

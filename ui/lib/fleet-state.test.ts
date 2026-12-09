@@ -532,6 +532,82 @@ describe("a subagent transcript is read once, on its own conversation", () => {
 });
 
 /**
+ * The agent chat's view state (T53.1): one pointer to the agent whose chat replaces the conversation's chat in
+ * the main column, and the transcript read that opens with it. The rendering half (`ui/AgentChat.svelte`) is
+ * its own test's; this half is which state a click writes, how many reads that click issues, and when the
+ * pointer dies with its conversation.
+ */
+describe("the viewed agent chat", () => {
+	/** The page on one conversation, with a fleet of two openable rows pushed onto it. */
+	function openOne(): { app: FlypiAppState; transport: FakeTransport } {
+		const transport = new FakeTransport();
+		const app = new FlypiAppState(transport);
+		app.watch();
+		transport.emit({ type: "connected" });
+		transport.emit({ type: "result", requestId: "r1", conversationId: "c1", sessionPath: "/tmp/a.jsonl" });
+		transport.emit({ type: "subagents", conversationId: "c1", availability: "available", agents: { a1: agent(), b2: agent({ id: "b2" }) } });
+		return { app, transport };
+	}
+
+	it("openAgentChat names the agent and asks for its transcript exactly once", () => {
+		const { app, transport } = openOne();
+		app.openAgentChat("a1");
+		expect(app.viewingAgent).toBe("a1");
+		const reads = transcriptReads(transport);
+		expect(reads).toHaveLength(1);
+		expect(reads[0]!.agentId).toBe("a1");
+		expect(reads[0]!.conversationId).toBe("c1");
+		expect(app.fleetTranscript("a1")).toMatchObject({ open: true, loading: true });
+	});
+
+	// Decision 3: one click, one wire request — the same pair a panel click performs, so a row already read
+	// (open, closed, or viewed before) re-opens from its existing read and asks for nothing.
+	it("does not ask again for a row whose read is already there", () => {
+		const { app, transport } = openOne();
+		app.openAgentChat("a1");
+		answerTranscript(transport, transcriptReads(transport)[0]!.requestId!, { ok: true, agentId: "a1", entries: said("done") });
+		app.closeAgentChat();
+		app.openAgentChat("a1");
+		expect(app.viewingAgent).toBe("a1");
+		expect(transcriptReads(transport)).toHaveLength(1);
+		expect(app.fleetTranscript("a1")?.entries).toHaveLength(1);
+	});
+
+	it("closeAgentChat clears the pointer and nothing else", () => {
+		const { app, transport } = openOne();
+		app.openAgentChat("a1");
+		app.closeAgentChat();
+		expect(app.viewingAgent).toBeNull();
+		// The read the open issued is still held on the chat, so a re-open asks nothing (the case above).
+		expect(transcriptReads(transport)).toHaveLength(1);
+	});
+
+	// The T52.4 failure mode again: the pointer names an agent of the conversation that was just forgotten,
+	// so it is cleared wherever the per-chat fleet state resets (`#resetChat`).
+	it("clears the viewed agent when the chat is rebound to a new conversation", () => {
+		const { app, transport } = openOne();
+		app.openAgentChat("a1");
+		expect(app.viewingAgent).toBe("a1"); // control
+
+		transport.emit({ type: "error", message: "unknown conversation c1", code: "unknownConversation", conversationId: "c1" });
+		const reopened = sentOf(transport, "switchSession").at(-1)!;
+		transport.emit({ type: "result", requestId: reopened.requestId!, conversationId: "c9", sessionPath: "/tmp/a.jsonl" });
+
+		expect(app.chats[0]!.conversationId).toBe("c9"); // control: the rebind happened
+		expect(app.viewingAgent).toBeNull();
+	});
+
+	it("does nothing when there is no conversation on screen", () => {
+		const transport = new FakeTransport();
+		const app = new FlypiAppState(transport);
+		expect(app.chats).toHaveLength(0);
+		app.openAgentChat("a1");
+		expect(app.viewingAgent).toBeNull();
+		expect(transcriptReads(transport)).toHaveLength(0);
+	});
+});
+
+/**
  * What the state behind a control does (T46.6.3), with no page in the way.
  *
  * The panel half (`ui/fleet-panel.test.ts`) is about what the operator reads. This half is about which `Chat`

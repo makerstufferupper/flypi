@@ -236,6 +236,15 @@ export function fleetGroups(snapshot: SubagentsSnapshot | undefined): FleetNode[
 }
 
 /**
+ * One row out of a snapshot by agent id, for the agent chat's header (T53.1). Same walk as `fleetGroups`
+ * reads by — the row's own `id`, never the record's key — so the two cannot disagree about which row a row
+ * is. `undefined` for an unknown id or no snapshot yet.
+ */
+export function fleetRowById(snapshot: SubagentsSnapshot | undefined, id: string): FleetRow | undefined {
+	return snapshot && Object.values(snapshot.agents).find((row) => row.id === id);
+}
+
+/**
  * The identity the page keys one node by, so that a frame adding a row cannot shift it to another index and
  * make Svelte rebuild it. That is not cosmetic here: a group's open state lives on its own `<details>`
  * element, and T46.4 measured a nested child landing **5.9 s** after its parent, so a frame that sorts a new

@@ -22,6 +22,7 @@ import {
 	workflowLine,
 	sidebarRowText,
 	sidebarTree,
+	fleetRowById,
 	olderLine,
 	SIDEBAR_FLEET_LIMIT,
 	type FleetNode,
@@ -170,6 +171,30 @@ describe("fleetGroups", () => {
 		expect(fleetGroups(snapshot(cycle))).toEqual([]);
 		// A root outside the cycle still renders, and the cycle still contributes nothing to it.
 		expect(labels(fleetGroups(snapshot({ ...cycle, p: row({ id: "p", startedAt: 1 }) })))).toEqual(["p"]);
+	});
+});
+
+describe("fleetRowById", () => {
+	// The agent chat's header names the agent it is showing (T53.1), so it needs one row out of a snapshot.
+	it("finds a row by id wherever it sits in the tree", () => {
+		const snap = snapshot({
+			p: row({ id: "p", startedAt: 1000 }),
+			child: row({ id: "child", parentAgentId: "p", depth: 2, startedAt: 2000 }),
+		});
+		expect(fleetRowById(snap, "p")?.id).toBe("p");
+		expect(fleetRowById(snap, "child")?.id).toBe("child");
+	});
+
+	// The same truth `fleetGroups` walks by: the row's own `id`, not the record's key.
+	it("reads the row's own id, not the record's key", () => {
+		const snap: SubagentsSnapshot = { availability: "available", agents: { wrongKey: row({ id: "real" }) } };
+		expect(fleetRowById(snap, "real")?.id).toBe("real");
+		expect(fleetRowById(snap, "wrongKey")).toBeUndefined();
+	});
+
+	it("has nothing for an unknown id, or before a snapshot arrives", () => {
+		expect(fleetRowById(snapshot({ a1: row() }), "nobody")).toBeUndefined();
+		expect(fleetRowById(undefined, "a1")).toBeUndefined();
 	});
 });
 
