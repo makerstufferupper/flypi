@@ -85,7 +85,7 @@ async function answerControl(transport: FakeTransport, requestId: string, contro
 async function mountView(
 	agents: Record<string, FleetRow> = tree,
 	id = "p",
-): Promise<{ app: FlypiAppState; transport: FakeTransport }> {
+): Promise<{ app: FlypiAppState; transport: FakeTransport; rerender: (props: { agentId: string }) => Promise<void> }> {
 	const transport = new FakeTransport();
 	const app = new FlypiAppState(transport);
 	app.watch();
@@ -96,9 +96,9 @@ async function mountView(
 	await tick();
 	app.openAgentChat(id);
 	await tick();
-	render(AgentChat as Parameters<typeof render>[0], { props: { app, agentId: id } });
+	const view = render(AgentChat as Parameters<typeof render>[0], { props: { app, agentId: id } });
 	await tick();
-	return { app, transport };
+	return { app, transport, rerender: view.rerender };
 }
 
 const name = () => document.querySelector("[data-role='agent-name']")?.textContent ?? "";
@@ -243,6 +243,20 @@ describe("the agent's transcript", () => {
 		expect(document.querySelector(".fleet-nocontrol")?.textContent).toBe(NO_CONTROL);
 		expect(controls()).toBeNull();
 	});
+
+	// The draft belongs to the agent it was typed for: a switch must not carry one agent's message to
+	// another's wire.
+	it("empties the steer box when the viewed agent changes", async () => {
+		const { rerender } = await mountView({ p: row(), q: row({ id: "q", description: "watches the deploy" }) });
+		await type(" stop touching main ");
+		expect(sendButton().disabled).toBe(false); // p's box is armed
+
+		await rerender({ agentId: "q" });
+		await tick();
+
+		expect(steerInput().value).toBe("");
+		expect(sendButton().disabled).toBe(true);
+	});
 });
 
 describe("the agent's controls", () => {
@@ -297,6 +311,9 @@ describe("the agent's controls", () => {
 		expect(outcome()).toContain("sending to this agent");
 		// The stop is held too: one press cannot become two, and a steer cannot race a stop.
 		expect(stopButton().disabled).toBe(true);
+		// And the box: `busy` still holds Send while the control is pending — the draft is kept, not sent twice.
+		expect(steerInput().value).toBe(" the CI failure is on the fixture ");
+		expect(sendButton().disabled).toBe(true);
 
 		// A steer's success carries no `settled` upstream, so it arrives `settled: false` — delivered, not unwinding.
 		await answerControl(transport, steers[0]!.requestId!, { ok: true, agentId: "p", settled: false });

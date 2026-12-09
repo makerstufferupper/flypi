@@ -17,6 +17,13 @@
 	const control = $derived(app.fleetControl(agentId));
 	const busy = $derived(controlBusy(control));
 	let draft = $state("");
+
+	// The draft belongs to the agent it was typed for: switching the viewed agent empties the box rather than
+	// handing one agent's message to another's wire.
+	$effect(() => {
+		agentId; // re-runs when the viewed agent changes
+		draft = "";
+	});
 </script>
 
 <!-- The way out is this view's own (decision 4); the sidebar is the navigation home and a session switch
